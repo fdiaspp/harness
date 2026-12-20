@@ -141,7 +141,15 @@ class Orchestrator:
         system_prompt = self._system_prompt
         history_limit = self._history_limit
 
-        bound_model = model.bind_tools(self._tools) if self._tools else model
+        if self._tools:
+            try:
+                bound_model = model.bind_tools(self._tools)
+            except NotImplementedError:
+                # Lightweight/offline models may already emit tool calls but not
+                # implement provider-specific schema binding.
+                bound_model = model
+        else:
+            bound_model = model
 
         def orchestrator(state: MessagesState) -> dict[str, list[AnyMessage]]:
             messages = build_prompt(
@@ -158,13 +166,13 @@ class Orchestrator:
         graph = StateGraph(MessagesState)
         graph.add_node("orchestrator", orchestrator)
         if self._tools:
-            graph.add_node("subagent_tools", ToolNode(list(self._tools)))
+            graph.add_node("tools", ToolNode(list(self._tools)))
             graph.add_conditional_edges(
                 "orchestrator",
                 tools_condition,
-                {"tools": "subagent_tools", END: END},
+                {"tools": "tools", END: END},
             )
-            graph.add_edge("subagent_tools", "orchestrator")
+            graph.add_edge("tools", "orchestrator")
         else:
             graph.add_edge("orchestrator", END)
         graph.add_edge(START, "orchestrator")

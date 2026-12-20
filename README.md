@@ -51,13 +51,14 @@ uv run python -m harness
 
 Agent definitions and runtime settings are loaded from YAML files in the fixed
 `config/agents/` directory. Each file defines one agent or subagent, and agents
-reference subagents by name. Invalid YAML, missing references and cycles fail
-fast with a sanitized message and exit code `2`.
+reference subagents by name. Invalid YAML, missing references, cycles, unknown
+tools and filesystem tools without allowed roots fail fast with a sanitized
+message and exit code `2`.
 
 Use `--agent NAME` to select a definition. Without it, `orchestrator` is used.
-Supported fields are `name`, `type`,
-`provider`, `model`, `temperature`, `system_prompt`, `log_level`,
-`history_limit`, `recursion_limit`, and `subagents`.
+Supported fields are `name`, `type`, `provider`, `model`, `temperature`,
+`system_prompt`, `log_level`, `history_limit`, `recursion_limit`, `subagents`,
+`tools` and `filesystem.allowed_roots`.
 
 Example:
 
@@ -92,6 +93,56 @@ Provider credentials are **not** harness variables: they come from the provider
 SDK's own variables (for example `OPENAI_API_KEY`). The harness never reads,
 prints or logs them, and a redaction filter masks their values if they ever
 appear in a log record or error message.
+
+## Tools
+
+Tools are opt-in per agent. A YAML allowlist names registered tools, and every
+filesystem path a tool receives must stay inside the roots declared under
+`filesystem.allowed_roots`:
+
+```yaml
+name: assistant
+type: agent
+tools:
+  - os.read
+  - os.write
+  - os.delete
+filesystem:
+  allowed_roots:
+    - workspace
+```
+
+| Tool | Behaviour |
+| --- | --- |
+| `os.read` | Reads a UTF-8 text file inside the allowed roots (`max_bytes`, default `200000`, max `5000000`) |
+| `os.write` | Creates or overwrites a UTF-8 text file (`create_parents` optional, default `false`) |
+| `os.delete` | Deletes a file or symlink, or a directory tree with `recursive: true`; destructive and always approval-gated |
+
+Relative roots and relative tool paths resolve against the process working
+directory. Paths are rejected when they contain `..`, resolve outside a root
+(including through a symlink), or target an allowlisted root for deletion. Tool
+names that are not registered fail configuration with the list of available
+tools, and the `os.*` tools require at least one allowed root. Omitting `tools` keeps an agent
+without tools, exactly as before, and the bundled `config/agents/*.yaml`
+definitions declare no tools; add an allowlist to opt in per agent.
+
+### Approval
+
+Destructive calls are gated by an explicit `ApprovalPolicy` callable. It receives
+a `ToolInvocation` (`tool`, `arguments`, `destructive`, `reason`) and returns
+`True` only to approve. The default is `deny_all`, so a CLI process that does not
+inject an approver refuses every delete with `ToolDeniedError` and leaves the
+target untouched; a policy that raises is also treated as a denial. Embedders can
+pass `approval=` to `cli._build_orchestrator` or call
+`harness.tools.build_agent_tools(..., approval=...)`; `approve_all` exists for
+tests and trusted automation only.
+
+### Audit
+
+Each tool outcome (`succeeded`, `failed`, `denied`) is appended to an `AuditLog`
+and emitted on the `harness.tools.audit` logger with the tool, action, path and a
+redacted detail line. File contents are never logged; a host can read the
+in-memory events for observability or export them.
 
 ## Providers and connectors
 
@@ -177,14 +228,18 @@ uv run ruff format --check # formatting
 ```
 
 Tests never call a provider: `tests/fake_model.py` implements
-`BaseChatModel` with canned replies, connector tests replace
-`langchain_ollama.ChatOllama` with a recording fake, and an autouse fixture
-clears `HARNESS_*`, provider credential and `OLLAMA_HOST` variables so ambient
-configuration cannot leak into results. `tests/test_connectors.py` covers
-provider selection, the `OLLAMA_HOST` default/override/validation path, unknown
-providers and model construction; `tests/test_cli.py` covers the interactive
-loop (exit/quit/EOF, blank lines, `/reset`, `/help`) and the sanitized error
-paths.
+`BaseChatModel` with canned replies, scripted tool-call messages and recorded
+prompts, connector tests replace `langchain_ollama.ChatOllama` with a recording
+fake, and an autouse fixture clears `HARNESS_*`, provider credential and
+`OLLAMA_HOST` variables so ambient configuration cannot leak into results.
+`tests/test_connectors.py` covers provider selection, the `OLLAMA_HOST`
+default/override/validation path, unknown providers and model construction;
+`tests/test_cli.py` covers the interactive loop (exit/quit/EOF, blank lines,
+`/reset`, `/help`) and the sanitized error paths. The tool layer is covered by
+`tests/test_tools_registry.py`, `tests/test_tools_config.py`,
+`tests/test_tools_policy.py`, `tests/test_os_tools.py`,
+`tests/test_tool_approval.py` and `tests/test_tool_injection.py`, all offline
+and using `tmp_path` directories.
 
 ## Architecture
 
@@ -196,8 +251,14 @@ python -m harness
         ├── harness.logging_setup  stderr logging + credential redaction filter
         ├── harness.models     Settings → connector registry → BaseChatModel
         │     └── harness.connectors  LLMConnector contract, registry, OllamaConnector
+        ├── harness.tools      tool registry, definitions, path policy, audit, os tools
+        │     ├── harness.tools.definitions  tool metadata + error types
+        │     ├── harness.tools.registry  registration, lookup, per-agent construction
+        │     ├── harness.tools.policy   filesystem roots + ApprovalPolicy (default deny)
+        │     ├── harness.tools.audit    AuditLog + redacted audit logger
+        │     └── harness.tools.os_tools  os.read, os.write, os.delete
         └── harness.agent      Orchestrator: LangGraph StateGraph + checkpointer
-                                 START → orchestrator → END
+                                  START → orchestrator → (tools) → END
 ```
 
 - **One node, one responsibility.** `orchestrator` is the only place the model
@@ -208,6 +269,14 @@ python -m harness
   subagent references are resolved and validated before model creation.
 - **Subagent tools.** Each referenced subagent is exposed to its parent as a
   `delegate_to_<name>` tool and runs with its own YAML model and prompt.
+- **Extensible tools.** `harness.tools` registers tool definitions with
+  factories; agents opt in through a YAML allowlist. All filesystem access is
+  validated against `filesystem.allowed_roots`, and destructive deletion needs an
+  explicit approval callable whose default denies.
+- **Namespaced tools.** Agents may opt into registered tools such as
+  `os.read`, `os.write`, and `os.delete` through a YAML allowlist. Filesystem
+  tools require explicit `filesystem.allowed_roots`; destructive operations use
+  a host approval policy that denies by default.
 - **Provider isolation.** Only `harness.connectors` imports a provider SDK, and
   it does so lazily inside the connector; the factory resolves
   `HARNESS_PROVIDER` through the registry and hands back a `BaseChatModel`.
@@ -234,14 +303,27 @@ src/harness/
   logging_setup.py        logging configuration and redaction
   models.py               chat model factory (Settings → connector → BaseChatModel)
   agent.py                orchestrator node, graph, conversation wrapper
+  tools/
+    __init__.py           public tool-layer exports
+    definitions.py        ToolDefinition, built-in definitions, tool error types
+    registry.py           registration, lookup and per-agent tool construction
+    policy.py             filesystem root policy and ApprovalPolicy (default deny)
+    audit.py              AuditEvent, AuditLog and the redacted audit logger
+    os_tools.py           os.read, os.write and os.delete implementations
 tests/
-  fake_model.py           offline BaseChatModel implementation
+  fake_model.py           offline BaseChatModel implementation (tool calls supported)
   conftest.py             env isolation and fixtures
   test_agent.py           graph, prompt windowing, conversation memory
   test_cli.py             REPL, commands, error handling, exit codes
   test_config.py          configuration parsing and validation
   test_connectors.py      provider selection, Ollama host/config, model construction
   test_logging_setup.py   redaction behaviour
+  test_tools_registry.py  built-in/custom registration and tool construction
+  test_tools_policy.py    path containment, traversal, symlinks and approvals
+  test_os_tools.py        read/write/delete semantics and audit outcomes
+  test_tool_approval.py   default denial and explicit approval behaviour
+  test_tools_config.py    YAML allowlists, filesystem roots, validation errors
+  test_tool_injection.py  tools wired into the graph, orchestrator and CLI
 docs/technical-spec.md    implementation specification
 ```
 
@@ -250,8 +332,20 @@ docs/technical-spec.md    implementation specification
 - **Add a provider:** subclass `LLMConnector`, decorate it with
   `@register_connector`, and select it with `HARNESS_PROVIDER` (see
   [Providers and connectors](#providers-and-connectors)).
-- **Add tools:** give the model `bind_tools(...)`, add a `ToolNode` and a
-  conditional edge from `orchestrator` back to itself.
+- **Add tools:** declare a `ToolDefinition` and decorate a factory with
+  `@register_tool` (re-exported by `harness.tools`), then list its name in an
+  agent YAML `tools` allowlist. Policy, audit and approval dependencies arrive
+  through `ToolContext`, so the agent graph does not change:
+
+  ```python
+  from harness.tools import ToolContext, ToolDefinition, register_tool
+
+  HTTP_GET = ToolDefinition(name="http.get", description="Fetch a URL.")
+
+
+  @register_tool(HTTP_GET)
+  def build_http_get(context: ToolContext): ...
+  ```
 - **Add persistence:** swap `InMemorySaver` for a durable checkpointer
   (`langgraph-checkpoint-postgres`, `-sqlite`) in `Orchestrator._build_graph`.
 - **Add policy:** add a guard node before `orchestrator` for input validation
@@ -262,6 +356,10 @@ docs/technical-spec.md    implementation specification
 - History is in-memory and per-process; nothing survives a restart.
 - Ollama is the only bundled connector; other providers need a small connector
   class (no code changes outside `connectors.py`).
-- No streaming, tool calling or multi-agent routing yet.
+- Tools are limited to the built-in filesystem set plus any you register; there
+  are no HTTP, shell or browser tools.
+- Approval is an injected callable, not an interactive prompt: the CLI defaults
+  to denying every deletion, and there is no approval UI yet.
+- No streaming or multi-agent routing beyond tool-based subagent delegation.
 - The redaction filter masks known secret values and secret-looking env vars;
   it is a safety net, not a substitute for never logging payloads.

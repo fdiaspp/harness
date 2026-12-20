@@ -8,3 +8,8 @@ history_limit: 40
 recursion_limit: 25
 subagents:
   - researcher
+tools:
+  - os.read
+filesystem:
+  allowed_roots:
+    - .

@@ -21,6 +21,7 @@ class FakeChatModel(BaseChatModel):
     """Chat model that replays canned replies and records its prompts."""
 
     responses: list[str] = Field(default_factory=lambda: ["fake reply"])
+    scripted_messages: list[AnyMessage] = Field(default_factory=list)
     calls: list[list[AnyMessage]] = Field(default_factory=list)
     fail_with: str | None = None
 
@@ -40,6 +41,8 @@ class FakeChatModel(BaseChatModel):
             raise RuntimeError(self.fail_with)
 
         index = len(self.calls) - 1
+        if index < len(self.scripted_messages):
+            return ChatResult(generations=[ChatGeneration(message=self.scripted_messages[index])])
         text = self.responses[index] if index < len(self.responses) else self.responses[-1]
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
@@ -47,3 +50,9 @@ class FakeChatModel(BaseChatModel):
         """Return the prompt passed to the most recent call."""
 
         return self.calls[-1]
+
+    def bind_tools(self, tools: Sequence[object], **kwargs: Any) -> BaseChatModel:
+        """Accept bound tools without changing behaviour (offline tool tests)."""
+
+        del tools, kwargs
+        return self

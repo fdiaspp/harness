@@ -18,6 +18,8 @@ from harness.config import (
     ConfigurationError,
     Settings,
 )
+from harness.tools.definitions import UnknownToolError
+from harness.tools.registry import get_tool_definition
 
 DEFAULT_AGENT_CONFIG_DIR = Path("config/agents")
 DEFAULT_AGENT_NAME = "orchestrator"
@@ -36,6 +38,8 @@ class AgentDefinition:
     history_limit: int = DEFAULT_HISTORY_LIMIT
     recursion_limit: int = DEFAULT_RECURSION_LIMIT
     subagents: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    allowed_roots: tuple[str, ...] = ()
 
     def settings(self) -> Settings:
         return Settings(
@@ -115,11 +119,25 @@ def _parse_definition(raw: Any, source: str) -> AgentDefinition:
     if agent_type not in {"agent", "subagent"}:
         raise ConfigurationError(f"{source}: type must be 'agent' or 'subagent'")
 
-    subagents = raw.get("subagents", [])
-    if not isinstance(subagents, list) or not all(
-        isinstance(item, str) and item.strip() for item in subagents
-    ):
-        raise ConfigurationError(f"{source}: subagents must be a list of non-empty names")
+    subagents = _string_list(raw.get("subagents", []), "subagents", source)
+
+    tools = _string_list(raw.get("tools", []), "tools", source)
+    for tool_name in tools:
+        try:
+            get_tool_definition(tool_name)
+        except UnknownToolError as exc:
+            raise ConfigurationError(f"{source}: {exc}") from exc
+
+    filesystem = raw.get("filesystem", {})
+    if not isinstance(filesystem, dict):
+        raise ConfigurationError(f"{source}: filesystem must be a YAML mapping")
+    allowed_roots = _string_list(
+        filesystem.get("allowed_roots", []), "filesystem.allowed_roots", source
+    )
+    filesystem_tools = [name for name in tools if get_tool_definition(name).requires_filesystem]
+    if filesystem_tools and not allowed_roots:
+        names = ", ".join(filesystem_tools)
+        raise ConfigurationError(f"{source}: tools {names} require filesystem.allowed_roots")
 
     temperature = raw.get("temperature")
     if temperature is not None and not isinstance(temperature, (int, float)):
@@ -146,7 +164,9 @@ def _parse_definition(raw: Any, source: str) -> AgentDefinition:
             description=description,
             type=agent_type,
             temperature=float(temperature) if temperature is not None else None,
-            subagents=tuple(subagents),
+            subagents=subagents,
+            tools=tools,
+            allowed_roots=allowed_roots,
             **values,
         )
     except ConfigurationError as exc:
@@ -158,6 +178,17 @@ def _required_string(raw: dict[str, Any], key: str, source: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigurationError(f"{source}: {key} must be a non-empty string")
     return value.strip()
+
+
+def _string_list(value: Any, label: str, source: str) -> tuple[str, ...]:
+    """Validate a YAML string list, trimming entries and dropping duplicates."""
+
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        raise ConfigurationError(f"{source}: {label} must be a list of non-empty strings")
+    items = (item.strip() for item in value)
+    return tuple(dict.fromkeys(items))
 
 
 def _validate_references(definitions: dict[str, AgentDefinition]) -> None:

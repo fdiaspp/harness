@@ -31,6 +31,7 @@ from harness.config import ConfigurationError, Settings, load_settings
 from harness.logging_setup import configure_logging, redact
 from harness.models import create_chat_model
 from harness.subagent_tools import build_subagent_tools
+from harness.tools import ApprovalPolicy, AuditLog, build_agent_tools, deny_all
 
 logger = logging.getLogger("harness.cli")
 
@@ -120,13 +121,29 @@ def _build_orchestrator(
     settings: Settings,
     definition: AgentDefinition | None = None,
     catalog: AgentCatalog | None = None,
+    *,
+    approval: ApprovalPolicy = deny_all,
+    audit: AuditLog | None = None,
+    base_dir: str | None = None,
 ) -> Orchestrator:
+    """Build the model and the agent's tool list.
+
+    ``approval`` defaults to :func:`harness.tools.policy.deny_all`; hosts that
+    want destructive tools must inject an explicit approver.
+    """
+
     model = create_chat_model(settings)
-    tools = (
-        build_subagent_tools(definition, catalog)
-        if definition is not None and catalog is not None
-        else ()
-    )
+    tools = ()
+    if definition is not None:
+        tools = build_agent_tools(
+            definition.tools,
+            allowed_roots=definition.allowed_roots,
+            approval=approval,
+            audit=audit,
+            base_dir=base_dir,
+        )
+    if definition is not None and catalog is not None:
+        tools = (*tools, *build_subagent_tools(definition, catalog))
     return Orchestrator(
         model,
         system_prompt=settings.system_prompt,

@@ -7,3 +7,8 @@ system_prompt: "You are a careful research assistant. Break questions into verif
 history_limit: 20
 recursion_limit: 15
 subagents: []
+tools:
+  - os.read
+filesystem:
+  allowed_roots:
+    - .
