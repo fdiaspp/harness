@@ -64,6 +64,20 @@ def test_build_tool_is_unknown_for_unregistered_name(tmp_path) -> None:
         build_tool("missing.tool", context)
 
 
+def test_read_tool_exposes_both_modes(tmp_path) -> None:
+    (tmp_path / "notes.txt").write_text("hi", encoding="utf-8")
+    (tmp_path / "folder").mkdir()
+    context = ToolContext(policy=FileSystemPolicy([tmp_path], base_dir=tmp_path))
+
+    tool = build_tool("os.read", context)
+
+    assert tool.args["mode"]["enum"] == ["text", "list"]
+    assert tool.args["mode"]["default"] == "text"
+    assert tool.args["max_entries"]["default"] == 1000
+    assert tool.invoke({"path": "notes.txt"}) == "hi"
+    assert tool.invoke({"path": "folder", "mode": "list"}) == "folder: 0 entries"
+
+
 def test_custom_tools_register_with_a_decorator(tmp_path) -> None:
     definition = ToolDefinition(name="test.echo", description="Echo the input")
 

@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 
-from harness.agent import extract_text
+from harness.agent import build_prompt, extract_text
 from harness.agent_config import AgentCatalog, AgentDefinition
 from harness.config import Settings
+from harness.context import build_client_context
 from harness.models import create_chat_model
 
 ModelFactory = Callable[[Settings], BaseChatModel]
@@ -36,10 +37,13 @@ def _build_tool(definition: AgentDefinition, model: BaseChatModel) -> BaseTool:
     description = definition.description or f"Delegate a task to the {definition.name} subagent."
 
     def delegate(task: str) -> str:
-        messages = [
-            SystemMessage(content=definition.system_prompt),
-            HumanMessage(content=task),
-        ]
+        # The subagent gets its own system prompt plus a fresh client context,
+        # generated per delegation rather than reused from the parent turn.
+        messages = build_prompt(
+            [HumanMessage(content=task)],
+            system_prompt=definition.system_prompt,
+            context=build_client_context(),
+        )
         return extract_text(model.invoke(messages))
 
     return StructuredTool.from_function(

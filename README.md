@@ -94,6 +94,34 @@ SDK's own variables (for example `OPENAI_API_KEY`). The harness never reads,
 prints or logs them, and a redaction filter masks their values if they ever
 appear in a log record or error message.
 
+### Client context
+
+Every model invocation receives a freshly generated client context as its own
+`SystemMessage`, placed after the agent's system prompt and before the
+conversation history:
+
+```
+Client context (generated for this request):
+- Current working directory: /home/user/project
+- Current UTC time: 2026-12-20T02:25:31Z
+- Username: user
+```
+
+- The working directory is read when the call is made (the process cwd at that
+  moment), and the timestamp is the current UTC time in ISO 8601 form.
+- The username comes from the environment, preferring `USER` over `USERNAME`;
+  the line is omitted when neither variable is set or both are blank.
+- The context is rebuilt for every call: each turn, each iteration of the tool
+  loop and each subagent delegation gets current values, never a stale copy.
+- It is generated inside the call path and is **not** written to graph state,
+  so conversation history and checkpoints stay free of time-sensitive machine
+  details.
+
+Tests inject the clock, workdir and environment through
+`harness.context.build_client_context(now=..., workdir=..., environ=...)`, so
+the suite stays deterministic. The block is advisory context for the model, not
+an authorization input: tool policy and approvals remain enforced independently.
+
 ## Tools
 
 Tools are opt-in per agent. A YAML allowlist names registered tools, and every
@@ -115,8 +143,27 @@ filesystem:
 | Tool | Behaviour |
 | --- | --- |
 | `os.read` | Reads a UTF-8 text file inside the allowed roots (`max_bytes`, default `200000`, max `5000000`) |
+| `os.read` with `mode: list` | Lists the directory at `path` instead of reading a file (`max_entries`, default `1000`, max `10000`) |
 | `os.write` | Creates or overwrites a UTF-8 text file (`create_parents` optional, default `false`) |
 | `os.delete` | Deletes a file or symlink, or a directory tree with `recursive: true`; destructive and always approval-gated |
+
+`os.read` keeps text mode as the default, so existing calls are unchanged and a
+directory argument still fails there — now with a hint to use `mode: list`. In
+list mode the result is a header line plus one line per entry, sorted by name:
+
+```
+.: 3 entries
+dir   src
+file  notes.txt (2048 bytes)
+link  current -> releases/v1
+```
+
+Kinds are `dir`, `file` (with its size), `link` (with its target) or `other`.
+Listing is read-only, needs no approval, and never follows a symlink, so an
+entry that points outside the roots is reported as a `link` without being read;
+a symlinked directory whose target is outside the roots is rejected like any
+other escaping path. Beyond `max_entries` the listing is truncated and the
+header reads `<path>: <n> of <total> entries (truncated)`.
 
 Relative roots and relative tool paths resolve against the process working
 directory. Paths are rejected when they contain `..`, resolve outside a root
@@ -140,9 +187,10 @@ tests and trusted automation only.
 ### Audit
 
 Each tool outcome (`succeeded`, `failed`, `denied`) is appended to an `AuditLog`
-and emitted on the `harness.tools.audit` logger with the tool, action, path and a
-redacted detail line. File contents are never logged; a host can read the
-in-memory events for observability or export them.
+and emitted on the `harness.tools.audit` logger with the tool, action (`read`,
+`list`, `write` or `delete`), path and a redacted detail line. File contents and
+listing entry names are never logged; a listing records only its entry count. A
+host can read the in-memory events for observability or export them.
 
 ## Providers and connectors
 
@@ -235,7 +283,11 @@ fake, and an autouse fixture clears `HARNESS_*`, provider credential and
 `tests/test_connectors.py` covers provider selection, the `OLLAMA_HOST`
 default/override/validation path, unknown providers and model construction;
 `tests/test_cli.py` covers the interactive loop (exit/quit/EOF, blank lines,
-`/reset`, `/help`) and the sanitized error paths. The tool layer is covered by
+`/reset`, `/help`) and the sanitized error paths. `tests/test_context.py` covers
+the client context block (workdir, UTC timestamp, `USER`/`USERNAME` precedence,
+omission) and asserts that the orchestrator refreshes it on every model call,
+including tool loops, that it is never persisted in graph state, and that
+subagent delegation receives its own fresh copy. The tool layer is covered by
 `tests/test_tools_registry.py`, `tests/test_tools_config.py`,
 `tests/test_tools_policy.py`, `tests/test_os_tools.py`,
 `tests/test_tool_approval.py` and `tests/test_tool_injection.py`, all offline
@@ -256,7 +308,8 @@ python -m harness
         │     ├── harness.tools.registry  registration, lookup, per-agent construction
         │     ├── harness.tools.policy   filesystem roots + ApprovalPolicy (default deny)
         │     ├── harness.tools.audit    AuditLog + redacted audit logger
-        │     └── harness.tools.os_tools  os.read, os.write, os.delete
+        │     └── harness.tools.os_tools  os.read (text/list), os.write, os.delete
+        ├── harness.context    fresh client context (workdir, UTC time, username)
         └── harness.agent      Orchestrator: LangGraph StateGraph + checkpointer
                                   START → orchestrator → (tools) → END
 ```
@@ -285,6 +338,11 @@ python -m harness
 - **Bounded prompts.** `build_prompt` applies `HARNESS_HISTORY_LIMIT` and
   advances the window to a human message so the model never receives a
   conversation truncated mid-exchange.
+- **Fresh client context.** Every model call receives a separately generated
+  `SystemMessage` with the current workdir, UTC timestamp and `USER`/`USERNAME`
+  value. The orchestrator node rebuilds it on each invocation (so tool-loop
+  iterations are fresh) and subagent delegation does the same; the generated
+  text never enters graph state, so history and checkpoints stay clean.
 - **Sanitized observability.** Logs go to stderr with timestamps and logger
   names; tracebacks are logged at `DEBUG` only, and every record is rendered
   through a `RedactingFormatter` (plus a `RedactionFilter`) that masks
@@ -302,6 +360,7 @@ src/harness/
   connectors.py           LLMConnector contract, provider registry, Ollama connector
   logging_setup.py        logging configuration and redaction
   models.py               chat model factory (Settings → connector → BaseChatModel)
+  context.py              fresh per-call client context (workdir, UTC time, username)
   agent.py                orchestrator node, graph, conversation wrapper
   tools/
     __init__.py           public tool-layer exports
@@ -309,7 +368,7 @@ src/harness/
     registry.py           registration, lookup and per-agent tool construction
     policy.py             filesystem root policy and ApprovalPolicy (default deny)
     audit.py              AuditEvent, AuditLog and the redacted audit logger
-    os_tools.py           os.read, os.write and os.delete implementations
+    os_tools.py           os.read (text + directory listing), os.write, os.delete
 tests/
   fake_model.py           offline BaseChatModel implementation (tool calls supported)
   conftest.py             env isolation and fixtures
@@ -318,6 +377,7 @@ tests/
   test_config.py          configuration parsing and validation
   test_connectors.py      provider selection, Ollama host/config, model construction
   test_logging_setup.py   redaction behaviour
+  test_context.py         client context contents and per-call freshness
   test_tools_registry.py  built-in/custom registration and tool construction
   test_tools_policy.py    path containment, traversal, symlinks and approvals
   test_os_tools.py        read/write/delete semantics and audit outcomes
@@ -358,6 +418,8 @@ docs/technical-spec.md    implementation specification
   class (no code changes outside `connectors.py`).
 - Tools are limited to the built-in filesystem set plus any you register; there
   are no HTTP, shell or browser tools.
+- `os.read` listing is one directory per call: no recursive traversal, glob
+  patterns or file-content search, and every listing is capped by `max_entries`.
 - Approval is an injected callable, not an interactive prompt: the CLI defaults
   to denying every deletion, and there is no approval UI yet.
 - No streaming or multi-agent routing beyond tool-based subagent delegation.

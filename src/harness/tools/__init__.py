@@ -6,7 +6,8 @@ Public surface:
 * :mod:`harness.tools.registry` - registration, lookup and per-agent construction;
 * :mod:`harness.tools.policy` - filesystem root policy and approval interface;
 * :mod:`harness.tools.audit` - structured, redacted audit trail;
-* :mod:`harness.tools.os_tools` - built-in ``os.read``, ``os.write``, ``os.delete``.
+* :mod:`harness.tools.os_tools` - built-in ``os.read`` (text read and directory
+  listing), ``os.write`` and ``os.delete``.
 
 The built-in tools register lazily on first registry use, so importing this
 package does not import LangChain tool implementations eagerly.

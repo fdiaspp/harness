@@ -21,6 +21,10 @@ key) so that domain work can start immediately.
   registry selected by `HARNESS_PROVIDER`, and an Ollama connector
   (`langchain-ollama`) as the default provider;
 - conversation memory held by an in-memory checkpointer keyed by `thread_id`;
+- a per-call client context (`harness.context`) injected as its own
+  `SystemMessage`: current working directory, UTC timestamp and
+  `USER`/`USERNAME`, regenerated on every model invocation and kept out of graph
+  state;
 - an extensible tool layer (`harness.tools`) with a registry, per-agent YAML
   allowlists, filesystem root policy, a default-deny approval interface, an
   audit trail and built-in `os.read`/`os.write`/`os.delete`;
@@ -295,8 +299,23 @@ configured, when the policy returns false, or when the policy raises.
 **FR-32 — Read and write tools.** `os.read` returns UTF-8 text from a regular
 file inside the roots, rejecting missing paths, directories, non-regular files,
 invalid UTF-8 and files larger than `max_bytes` (default `200000`, maximum
-`5000000`). `os.write` creates or overwrites a UTF-8 file inside the roots,
+`5000000`). With `mode="list"` it lists the directory at the path instead of
+reading a file; `mode="text"` (default) keeps the pre-existing read behaviour.
+`os.write` creates or overwrites a UTF-8 file inside the roots,
 refusing directories and missing parents unless `create_parents=true`.
+
+**FR-32a — Directory listing through `os.read`.** `os.read` accepts
+`mode` (`text` | `list`, default `text`), `max_bytes` and `max_entries`
+(default `1000`, maximum `10000`). In list mode the path must resolve inside the
+roots and be an existing directory; files, missing paths and escaping paths are
+rejected under the same policy as reads. The output is one header line
+(`<path>: <n> entries`, or `<path>: <n> of <total> entries (truncated)`) followed
+by one line per entry, sorted by name: `dir`, `file` (with its size in bytes),
+`link` (with its target) or `other`. Symlinks are reported, never followed, so a
+listing cannot expand access outside the allowed roots (a symlinked directory
+outside the roots is rejected when it is the requested path). Listing is
+non-destructive, requires no approval, and audits `action="list"` with the entry
+count as detail.
 
 **FR-33 — Delete tool.** `os.delete` deletes files and symlinks (removing the
 link, not its target) and, with `recursive=true`, directory trees. Every
@@ -313,6 +332,17 @@ selected agent's allowlist and roots and injects them into `Orchestrator`
 conditional edge when tools exist and keeps `START → orchestrator → END`
 otherwise. Hosts may inject `approval`, `audit` and `base_dir` explicitly; the
 default connector path performs no approval.
+
+**FR-36 — Client context.** Every model invocation receives a freshly generated
+client context as a separate `SystemMessage`, after the agent system prompt and
+before the conversation history. The block contains the current working
+directory (resolved at call time), the current UTC timestamp in
+`YYYY-MM-DDTHH:MM:SSZ` form, and the username read from the environment with
+`USER` preferred over `USERNAME`; the username line is omitted when neither
+variable holds a non-blank value. The context is rebuilt on every invocation,
+including each iteration of the tool loop and each subagent delegation, and is
+never written to graph state. `harness.context.build_client_context` accepts
+`workdir`, `now` and `environ` for deterministic tests.
 
 ## 7. Non-Functional Requirements
 
@@ -344,6 +374,7 @@ default connector path performs no approval.
 | Logging | `src/harness/logging_setup.py` | root logger configuration on stderr, `RedactionFilter`, `RedactingFormatter`, `redact()` |
 | Connectors | `src/harness/connectors.py` | `LLMConnector` contract, `register_connector`/`get_connector`/`available_providers`, `OllamaConnector`, `UnknownProviderError` |
 | Model factory | `src/harness/models.py` | `Settings` → connector → `BaseChatModel`, temperature optional |
+| Client context | `src/harness/context.py` | `build_client_context`, `resolve_username`; fresh workdir/UTC/user block per model call |
 | Agent | `src/harness/agent.py` | `build_prompt`, `extract_text`, `Orchestrator` (graph + memory) |
 | Agent config | `src/harness/agent_config.py` | YAML catalog, tool allowlists, filesystem roots, subagent validation |
 | Subagent tools | `src/harness/subagent_tools.py` | `delegate_to_<name>` tools |
@@ -351,7 +382,7 @@ default connector path performs no approval.
 | Tool registry | `src/harness/tools/registry.py` | registration, lookup, `ToolContext`, per-agent construction |
 | Tool policy | `src/harness/tools/policy.py` | filesystem roots, `ToolInvocation`, `ApprovalPolicy`, default deny |
 | Tool audit | `src/harness/tools/audit.py` | `AuditEvent`, `AuditLog`, redacted logging |
-| OS tools | `src/harness/tools/os_tools.py` | `os.read`, `os.write`, `os.delete` |
+| OS tools | `src/harness/tools/os_tools.py` | `os.read` (text read and directory listing), `os.write`, `os.delete` |
 | Entry point | `src/harness/__main__.py` | `sys.exit(main())` for `python -m harness` |
 | Test fake | `tests/fake_model.py` | `FakeChatModel(BaseChatModel)` with canned replies and recorded prompts |
 
@@ -366,7 +397,8 @@ stdin ──▶ cli.run_repl ──▶ Orchestrator.send(text)
                               ▼
                         StateGraph(MessagesState)
                 START ─▶ orchestrator ─▶ END
-                           │  build_prompt(state.messages, system_prompt, history_limit)
+                           │  build_prompt(state.messages, system_prompt,
+                           │              history_limit, context=build_client_context())
                            │  model.invoke(messages)  ← injected BaseChatModel
                            │  tool_calls? ─▶ tools (ToolNode) ─▶ orchestrator
                            └─ return {"messages": [AIMessage]}
@@ -418,6 +450,11 @@ BaseChatModel  ──▶ Orchestrator (graph never sees provider details)
   invalid endpoints fail fast.
 - *Config is read once* at startup; runtime changes require a restart
   (predictable, no partial reconfiguration).
+- *Client context is per call, never state.* `build_client_context` runs inside
+  the orchestrator node and in each subagent delegation, so tool-loop iterations
+  and delegations see current values; nothing it produces is returned in the
+  node's state update, keeping checkpoints free of machine and time details.
+  Deterministic tests inject `now`, `workdir` and `environ`.
 - *Tools are allowlisted, not ambient.* Configuration validates tool names and
   roots at startup, tool construction happens once per process, and a tool can
   only receive paths through the shared `FileSystemPolicy`. Adding a capability
@@ -484,7 +521,9 @@ configuration loading and agents without the field receive no system tools.
 
 The initial filesystem tools are `os.read`, `os.write`, and `os.delete`.
 `filesystem.allowed_roots` is required for these tools. Paths are canonicalized
-and checked for traversal and symlink escapes. `os.delete` supports recursive
+and checked for traversal and symlink escapes. `os.read` reads a file by default
+and, with `mode="list"`, returns a sorted, kind-tagged directory listing that
+reports symlinks without following them. `os.delete` supports recursive
 directory removal, but destructive calls require a host approval policy and
 default to denial. Each call emits a redacted audit event.
 
@@ -559,7 +598,7 @@ selectable through `HARNESS_MODEL`, and no connector hardcodes a model.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `tool` | `str` | tool name such as `os.delete` |
-| `action` | `str` | `read`, `write`, `delete` |
+| `action` | `str` | `read`, `list`, `write`, `delete` |
 | `outcome` | `str` | `succeeded`, `failed` or `denied` |
 | `path` | `str` | requested path, credential-redacted and length-bounded |
 | `detail` | `str` | size/count or sanitized error, redacted and capped at 200 characters |
@@ -646,6 +685,14 @@ class OllamaConnector(LLMConnector):
 # harness.models
 def create_chat_model(settings: Settings) -> BaseChatModel: ...
 
+# harness.context
+CONTEXT_HEADER: str
+USERNAME_ENV_VARS: tuple[str, ...]          # ("USER", "USERNAME")
+def resolve_username(environ: Mapping[str, str] | None = None) -> str | None: ...
+def build_client_context(*, workdir: str | os.PathLike[str] | None = None,
+                         now: datetime | None = None,
+                         environ: Mapping[str, str] | None = None) -> str: ...
+
 # harness.tools
 class ToolError(ValueError): ...
 class UnknownToolError(ToolError): ...
@@ -704,7 +751,7 @@ class AuditLog:
                path: str = "", detail: str = "") -> AuditEvent: ...
 
 def build_prompt(messages: Sequence[AnyMessage], *, system_prompt: str = "",
-                 history_limit: int = 0) -> list[AnyMessage]: ...
+                 history_limit: int = 0, context: str | None = None) -> list[AnyMessage]: ...
 def extract_text(message: AnyMessage) -> str: ...
 
 class Orchestrator:
@@ -764,9 +811,11 @@ automatically — the user can resend the message.
    `/reset` → new `thread_id`; `/help` → print commands; otherwise →
    `Orchestrator.send(text)`.
 6. `send()` invokes the graph with the new `HumanMessage`; the node builds the
-   prompt (system message + windowed history), calls the model, appends the
-   reply, and the checkpointer stores the new state. A reply with tool calls is
-   routed to the `tools` node and back to `orchestrator` until the model answers.
+   prompt (system message + freshly generated client context + windowed
+   history), calls the model, appends the reply, and the checkpointer stores the
+   new state. A reply with tool calls is routed to the `tools` node and back to
+   `orchestrator` until the model answers; every model call regenerates the
+   context.
 7. The reply text is written to stdout; the loop continues.
 
 **Alternative flow — one-shot mode**
@@ -870,17 +919,26 @@ while `../` and a delete without an approver are refused.
   human-boundary trimming), `extract_text` (string and block content),
   single-turn reply, cross-turn history accumulation, `/reset` isolation,
   history-limit application, model error propagation.
+- `tests/test_context.py` — client context contents (workdir, UTC timestamp,
+  `USER`/`USERNAME` precedence, omission when unavailable), default cwd
+  resolution, per-call freshness across tool loops, absence from graph state,
+  and the subagent delegation path.
 - `tests/test_agent_config.py` — agent/subagent loading, reference and cycle
   validation, delegation tools.
 - `tests/test_tools_registry.py` — built-in registration, definitions, unknown
   tool errors, custom decorator registration, name-mismatch rejection,
-  `build_agent_tools` default denial.
+  `os.read` mode schema (text/list, `max_entries`), `build_agent_tools` default
+  denial.
 - `tests/test_tools_policy.py` — relative/absolute resolution, root containment,
   traversal and symlink escape rejection, empty-policy fail-closed behaviour,
   root-deletion guard, `deny_all`/`approve_all` and `require_approval` branches.
 - `tests/test_os_tools.py` — read/write/delete success paths, missing files,
   directories, binary/oversized reads, `max_bytes` validation, parent creation,
-  recursive delete, root/symlink safeguards and audit outcomes.
+  recursive delete, root/symlink safeguards and audit outcomes, plus `os.read`
+  listing: sorted kinds and sizes, header/truncation with `max_entries`, empty
+  directories, symlink targets reported but not followed, symlinked-directory
+  escapes rejected, non-directory and out-of-root targets, unknown `mode` and
+  approval-free listing.
 - `tests/test_tool_approval.py` — default deny, structured invocation contents,
   explicit grant, denying and raising approvers, reads bypassing approval.
 - `tests/test_tools_config.py` — tool allowlists, filesystem roots, unknown
@@ -973,13 +1031,22 @@ while `../` and a delete without an approver are refused.
     `ConfigurationError` naming available tools, and the CLI exits 2.
 17. Paths outside a root, `..` traversal, symlink escapes and deletion of a root
     are rejected; file contents are never logged.
-18. `os.delete` without an injected approver raises `ToolDeniedError` and leaves
+18. `os.read` with `mode=list` returns a sorted, kind-tagged listing of a
+    directory inside the roots, truncates at `max_entries`, reports symlinks
+    without following them and rejects non-directory or out-of-root targets;
+    `mode=text` (default) still returns file contents and still rejects
+    directories.
+19. `os.delete` without an injected approver raises `ToolDeniedError` and leaves
     the target untouched; an approving callable removes it.
-19. Tool outcomes appear in `AuditLog.events` as `succeeded`, `failed` or
+20. Tool outcomes appear in `AuditLog.events` as `succeeded`, `failed` or
     `denied`, with redacted path/detail values.
-20. `uv run pytest` covers registry, config, path policy, read/write/delete,
+21. `uv run pytest` covers registry, config, path policy, read/write/delete/listing,
     approval and injection offline, and the full suite still passes with agents
     that declare no tools.
+22. Every model request carries exactly one freshly generated client-context
+    `SystemMessage` (workdir, UTC timestamp, optional username) on both the
+    orchestrator path — including each tool-loop iteration — and the subagent
+    delegation path, and the context never appears in graph state.
 
 ## 15. Risks and Mitigations
 
@@ -994,13 +1061,15 @@ while `../` and a delete without an approver are refused.
 | In-memory history lost on restart | Low — expected for a harness | High | Documented limitation; durable checkpointer documented as the extension path |
 | Upstream API drift (LangGraph/LangChain 1.x) | Medium | Medium | Version bounds `>=1.0,<2.0`; `uv.lock` committed for reproducibility |
 | Command words colliding with chat content (`reset`, `help`) | Low | Low | Slash-prefixed aliases are canonical; `/help` documents the exact set |
-| Filesystem tool escapes an allowed root via `..` or symlink | High — data exposure or loss | Low | Lexical + canonical containment checks, `..` rejection, root-deletion guard, and tests for traversal and symlink escapes |
+| Filesystem tool escapes an allowed root via `..` or symlink | High — data exposure or loss | Low | Lexical + canonical containment checks, `..` rejection, root-deletion guard, listing that reports symlinks instead of following them, and tests for traversal and symlink escapes |
+| Huge directory makes a listing expensive | Low — latency/memory | Low | Entries are capped by `max_entries` (default 1000) with an explicit truncation header; symlink targets are read but never expanded |
 | Destructive tool runs without human consent | High — data loss | Low | `ApprovalPolicy` is explicit and defaults to `deny_all`; raising policies fail closed; tests assert default denial |
 | Tool errors or paths leak secrets into logs | Medium — credential leak | Low | Audit paths/details pass through `redact()` and are capped at 200 characters; file contents are never audited |
 | Reviewing tool outcomes is impossible after an incident | Medium — weak forensics | Medium | `AuditLog.events` keeps structured outcomes and the `harness.tools.audit` logger emits them; export/persistence remains follow-up work |
 | Registered tool behaves outside its declared policy | Medium — confused capability | Low | Factories receive the shared `ToolContext`; path access goes through `FileSystemPolicy`, and the registry checks definition/factory name agreement |
 | Tests silently calling a real provider | High — flaky/leaky CI | Low | Only `FakeChatModel` is used; autouse fixture clears `HARNESS_*` and credential variables |
 | Terminal-encoding issues on non-UTF-8 consoles | Low | Low | Output is plain text; no colour or box drawing |
+| Client context discloses the local path and username to the provider | Medium — privacy | High (by design) | The block is documented in README/spec; it is advisory only and never used for authorization, and no other machine details are collected |
 | Over-engineering creep into the "minimal" harness | Medium — slows adoption | Medium | Non-goals fixed in section 3; one node, one connector, one tool registry, no abstractions without tests |
 
 ## 16. Open Questions
@@ -1033,6 +1102,9 @@ while `../` and a delete without an approver are refused.
     retention window is appropriate for filesystem operations?
 12. Should `filesystem.allowed_roots` support per-tool roots (for example a
     read-only root and a writable root) instead of one allowlist per agent?
+13. Should directory listing stay a `mode` of `os.read` or become a dedicated
+    `os.list` tool (with recursive and depth options) once recursive traversal
+    or glob patterns are required?
 
 ## 17. Implementation Plan
 
@@ -1092,10 +1164,36 @@ while `../` and a delete without an approver are refused.
 - Added the `tools` graph node and offline tests for registry, config, path
   policy, read/write/delete, approval and injection; documented the design.
 
+**Phase 8 — Client context (complete)**
+
+- Added `harness.context` (`build_client_context`, `resolve_username`) producing a
+  fresh per-call `SystemMessage` with the current working directory, UTC
+  timestamp and `USER`/`USERNAME` (omitted when unavailable).
+- `build_prompt` accepts `context`; the orchestrator node regenerates it on every
+  invocation, including tool-loop iterations, and `subagent_tools` does the same
+  per delegation. The generated text is never written to graph state.
+- Added `tests/test_context.py` and updated agent tests for the extra system
+  message; documented the behaviour in the README and this specification.
+
+**Phase 9 — Directory listing through `os.read` (complete)**
+
+- Added `mode` (`text` | `list`), `max_entries` and `DirectoryEntry` rendering to
+  `os.read`; list mode resolves the path through the same `FileSystemPolicy`,
+  requires an existing directory, sorts entries, reports `dir`/`file`/`link`/
+  `other`, truncates at `max_entries`, never follows symlinks, and audits
+  `action="list"` with the entry count.
+- Kept text mode as the default for backward compatibility and added the
+  `mode='list'` hint to the directory error.
+- Extended `tests/test_os_tools.py` (listing, security, limits, errors) and
+  `tests/test_tools_registry.py` (tool schema); updated README and this
+  specification.
+
 **Dependencies between phases**: 1 depends on 0; 2 depends on 1; 3 depends on
 1–2 for accurate content; 4 depends on 1–3; 5 depends on 1–4 (connector layer is
 additive to the core runtime); 6 depends on 5; 7 depends on 1–6 (the tool layer
-builds on the stable runtime and connector seams).
+builds on the stable runtime and connector seams); 8 depends on 1 and 7 (it
+touches the orchestrator node and the subagent delegation tool); 9 depends on 7
+(listing extends the read tool and its policy).
 
 ## 18. Suggested Task Breakdown
 
@@ -1133,8 +1231,9 @@ builds on the stable runtime and connector seams).
 `harness` is a deliberately small LangGraph CLI: one `StateGraph` with one
 `orchestrator` node, an injected chat model, in-memory conversation memory keyed
 by thread id, a pluggable LLM connector layer (Ollama by default), an extensible
-filesystem tool layer with per-agent allowlists and default-deny deletion
-approval, strict `HARNESS_*`/`OLLAMA_HOST` configuration, sanitized stderr
+filesystem tool layer with per-agent allowlists, text reads plus symlink-safe
+directory listing and default-deny deletion approval, strict
+`HARNESS_*`/`OLLAMA_HOST` configuration, sanitized stderr
 logging, and an offline test suite built on a fake model and fake provider SDK.
 It runs with `python -m harness`, supports one-shot prompts for scripting, and
 exits predictably on `exit`, `quit`, EOF, configuration errors (2) and failed

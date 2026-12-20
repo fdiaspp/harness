@@ -4,11 +4,19 @@ Every path is validated by :class:`harness.tools.policy.FileSystemPolicy` before
 I/O, every outcome is audited, and deletion is destructive by definition: it
 requires an explicit approval from the host-supplied
 :class:`harness.tools.policy.ApprovalPolicy` (the default policy denies).
+
+``os.read`` reads a UTF-8 text file by default and lists a directory when called
+with ``mode="list"``. Listing is read-only and never follows the symlinks it
+reports, so it cannot widen access beyond the declared roots.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 
 from langchain_core.tools import BaseTool, StructuredTool
 
@@ -26,6 +34,34 @@ from harness.tools.registry import ToolContext, register_tool
 
 DEFAULT_MAX_READ_BYTES = 200_000
 MAX_READ_BYTES = 5_000_000
+
+DEFAULT_MAX_LIST_ENTRIES = 1_000
+MAX_LIST_ENTRIES = 10_000
+
+READ_MODE_TEXT = "text"
+READ_MODE_LIST = "list"
+READ_MODES: tuple[str, ...] = (READ_MODE_TEXT, READ_MODE_LIST)
+
+_ENTRY_KIND_WIDTH = 5
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryEntry:
+    """One entry of a directory listing, rendered on a single line."""
+
+    name: str
+    kind: str
+    size: int | None = None
+    target: str | None = None
+
+    def render(self) -> str:
+        line = f"{self.kind:<{_ENTRY_KIND_WIDTH}} {self.name}"
+        if self.size is not None:
+            unit = "byte" if self.size == 1 else "bytes"
+            line = f"{line} ({self.size} {unit})"
+        if self.target is not None:
+            line = f"{line} -> {self.target}"
+        return line
 
 
 def _resolve(context: ToolContext, path: str) -> ResolvedPath:
@@ -77,6 +113,13 @@ def _check_max_bytes(max_bytes: int) -> None:
         raise ToolError(f"max_bytes must be between 1 and {MAX_READ_BYTES}")
 
 
+def _check_max_entries(max_entries: int) -> None:
+    if isinstance(max_entries, bool) or not isinstance(max_entries, int):
+        raise ToolError("max_entries must be an integer")
+    if not 1 <= max_entries <= MAX_LIST_ENTRIES:
+        raise ToolError(f"max_entries must be between 1 and {MAX_LIST_ENTRIES}")
+
+
 def read_text(
     context: ToolContext,
     path: str,
@@ -91,7 +134,7 @@ def read_text(
         if not resolved.real.exists():
             raise ToolError(f"file does not exist: {path}")
         if resolved.real.is_dir():
-            raise ToolError(f"path is a directory, not a file: {path}")
+            raise ToolError(f"path is a directory, not a file: {path} (use mode='list' to list it)")
         if not resolved.real.is_file():
             raise ToolError(f"path is not a regular file: {path}")
         try:
@@ -110,6 +153,121 @@ def read_text(
 
     _success(context, OS_READ, "read", path, f"{len(data)} bytes")
     return text
+
+
+def _readlink(path: str) -> str | None:
+    try:
+        return os.readlink(path)
+    except OSError:
+        return None
+
+
+def _clean_label(text: str) -> str:
+    """Escape control characters so one entry always renders on one line."""
+
+    return "".join(char if char.isprintable() else f"\\x{ord(char):02x}" for char in text)
+
+
+def _entry_size(entry: os.DirEntry[str]) -> int | None:
+    try:
+        return entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+
+
+def _scan_directory(directory: Path) -> list[DirectoryEntry]:
+    """Describe every entry of ``directory`` without following symlinks."""
+
+    entries: list[DirectoryEntry] = []
+    with os.scandir(directory) as scanned:
+        for entry in scanned:
+            name = _clean_label(entry.name)
+            if entry.is_symlink():
+                target = _readlink(entry.path)
+                entries.append(
+                    DirectoryEntry(
+                        name,
+                        "link",
+                        target=None if target is None else _clean_label(target),
+                    )
+                )
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    entries.append(DirectoryEntry(name, "dir"))
+                elif entry.is_file(follow_symlinks=False):
+                    entries.append(DirectoryEntry(name, "file", size=_entry_size(entry)))
+                else:
+                    entries.append(DirectoryEntry(name, "other"))
+            except OSError:
+                # A racy or unreadable entry is still reported, never expanded.
+                entries.append(DirectoryEntry(name, "other"))
+    entries.sort(key=lambda item: item.name)
+    return entries
+
+
+def list_directory(
+    context: ToolContext,
+    path: str,
+    *,
+    max_entries: int = DEFAULT_MAX_LIST_ENTRIES,
+) -> str:
+    """Return the sorted entries of a directory inside the policy roots.
+
+    The result is one header line (requested path, entry count, truncation
+    marker) followed by one fixed-kind line per entry: ``dir``, ``file``
+    (with size in bytes), ``link`` (with its target, never followed) or
+    ``other``. Symlinks are reported as links so a listing cannot be used to
+    read or traverse entries outside the allowed roots.
+    """
+
+    try:
+        _check_max_entries(max_entries)
+        resolved = _resolve(context, path)
+        directory = resolved.real
+        if not directory.exists():
+            raise ToolError(f"path does not exist: {path}")
+        if not directory.is_dir():
+            raise ToolError(f"path is not a directory: {path}")
+        try:
+            entries = _scan_directory(directory)
+        except OSError as exc:
+            raise _os_error("list", path, exc) from exc
+        total = len(entries)
+        shown = entries[:max_entries]
+    except ToolError as exc:
+        _failure(context, OS_READ, "list", path, exc)
+        raise
+
+    header = f"{_clean_label(path)}: {len(shown)} entries"
+    if len(shown) < total:
+        header = f"{_clean_label(path)}: {len(shown)} of {total} entries (truncated)"
+    lines = [header, *(entry.render() for entry in shown)]
+    text = "\n".join(lines)
+
+    detail = f"{len(shown)} of {total} entries" if len(shown) < total else f"{total} entries"
+    _success(context, OS_READ, "list", path, detail)
+    return text
+
+
+def read_path(
+    context: ToolContext,
+    path: str,
+    *,
+    mode: str = READ_MODE_TEXT,
+    max_bytes: int = DEFAULT_MAX_READ_BYTES,
+    max_entries: int = DEFAULT_MAX_LIST_ENTRIES,
+) -> str:
+    """Run ``os.read`` in text mode (default) or directory-listing mode."""
+
+    if mode == READ_MODE_LIST:
+        return list_directory(context, path, max_entries=max_entries)
+    if mode == READ_MODE_TEXT:
+        return read_text(context, path, max_bytes=max_bytes)
+
+    error = ToolError(f"mode must be one of: {', '.join(READ_MODES)}")
+    _failure(context, OS_READ, "read", path, error)
+    raise error
 
 
 def write_text(
@@ -200,8 +358,19 @@ def delete_path(
 
 @register_tool(OS_READ)
 def _build_read_tool(context: ToolContext) -> BaseTool:
-    def read(path: str, max_bytes: int = DEFAULT_MAX_READ_BYTES) -> str:
-        return read_text(context, path, max_bytes=max_bytes)
+    def read(
+        path: str,
+        mode: Literal["text", "list"] = READ_MODE_TEXT,
+        max_bytes: int = DEFAULT_MAX_READ_BYTES,
+        max_entries: int = DEFAULT_MAX_LIST_ENTRIES,
+    ) -> str:
+        return read_path(
+            context,
+            path,
+            mode=mode,
+            max_bytes=max_bytes,
+            max_entries=max_entries,
+        )
 
     return StructuredTool.from_function(
         func=read,

@@ -70,6 +70,11 @@ def test_single_turn_returns_model_reply(fake_model: FakeChatModel) -> None:
 
     prompt = fake_model.last_prompt()
     assert isinstance(prompt[0], SystemMessage)
+    assert prompt[0].content == "system"
+    # The client context is a separate system message, never merged into the
+    # authored prompt.
+    assert isinstance(prompt[1], SystemMessage)
+    assert prompt[1].content.startswith("Client context")
     assert isinstance(prompt[-1], HumanMessage)
     assert prompt[-1].content == "hi"
 
@@ -82,7 +87,9 @@ def test_history_accumulates_across_turns(fake_model: FakeChatModel) -> None:
     assert orchestrator.send("second") == "two"
 
     second_prompt = fake_model.calls[1]
-    assert [message.content for message in second_prompt] == ["first", "one", "second"]
+    assert [
+        message.content for message in second_prompt if not isinstance(message, SystemMessage)
+    ] == ["first", "one", "second"]
 
 
 def test_reset_starts_a_new_thread(fake_model: FakeChatModel) -> None:
@@ -94,7 +101,11 @@ def test_reset_starts_a_new_thread(fake_model: FakeChatModel) -> None:
 
     assert orchestrator.thread_id != original_thread
     orchestrator.send("fresh")
-    assert [message.content for message in fake_model.last_prompt()] == ["fresh"]
+    assert [
+        message.content
+        for message in fake_model.last_prompt()
+        if not isinstance(message, SystemMessage)
+    ] == ["fresh"]
 
 
 def test_history_limit_applies_to_conversation(fake_model: FakeChatModel) -> None:
@@ -104,7 +115,11 @@ def test_history_limit_applies_to_conversation(fake_model: FakeChatModel) -> Non
     for text in ("first", "second", "third"):
         orchestrator.send(text)
 
-    assert [message.content for message in fake_model.last_prompt()] == ["third"]
+    assert [
+        message.content
+        for message in fake_model.last_prompt()
+        if not isinstance(message, SystemMessage)
+    ] == ["third"]
 
 
 def test_model_errors_propagate(fake_model: FakeChatModel) -> None:
@@ -123,4 +138,8 @@ def test_reset_discards_previous_messages(fake_model: FakeChatModel) -> None:
 
     orchestrator.send("second")
 
-    assert [message.content for message in fake_model.last_prompt()] == ["second"]
+    assert [
+        message.content
+        for message in fake_model.last_prompt()
+        if not isinstance(message, SystemMessage)
+    ] == ["second"]

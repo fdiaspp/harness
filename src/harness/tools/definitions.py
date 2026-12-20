@@ -41,8 +41,11 @@ class ToolDefinition:
 OS_READ = ToolDefinition(
     name="os.read",
     description=(
-        "Read a UTF-8 text file inside the agent's allowed filesystem roots. "
-        "Returns the file contents."
+        "Read a UTF-8 text file inside the agent's allowed filesystem roots and "
+        "return its contents. With mode='list', list the directory at the path "
+        "instead: the result is a header line plus one 'dir', 'file', 'link' or "
+        "'other' line per entry, sorted by name and capped by max_entries. "
+        "Listing never follows symlinks."
     ),
     requires_filesystem=True,
 )
