@@ -1,0 +1,10 @@
+name: orchestrator
+description: Default concise, helpful orchestrator agent.
+provider: ollama
+model: qwen3:8b
+temperature: null
+system_prompt: "You are a concise, helpful orchestrator agent. Understand the user's goal, answer directly when you can, and ask a focused clarifying question when the request is ambiguous. Keep replies short and actionable."
+history_limit: 40
+recursion_limit: 25
+subagents:
+  - researcher

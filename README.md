@@ -14,7 +14,7 @@ retrievers, or additional graph nodes without untangling framework scaffolding.
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
 - [Ollama](https://ollama.com) reachable at `OLLAMA_HOST` (default
   `http://localhost:11434`), with the model you intend to use pulled:
-  `ollama serve` and `ollama pull llama3.2`
+  `ollama serve` and `ollama pull qwen3:8b`
 
 ## Setup
 
@@ -49,13 +49,38 @@ uv run python -m harness
 
 ## Configuration
 
-All settings are read from environment variables. Empty values are treated as
-unset, invalid values fail fast with a sanitized message and exit code `2`.
+Agent definitions and runtime settings are loaded from YAML files in the fixed
+`config/agents/` directory. Each file defines one agent or subagent, and agents
+reference subagents by name. Invalid YAML, missing references and cycles fail
+fast with a sanitized message and exit code `2`.
+
+Use `--agent NAME` to select a definition. Without it, `orchestrator` is used.
+Supported fields are `name`, `type`,
+`provider`, `model`, `temperature`, `system_prompt`, `log_level`,
+`history_limit`, `recursion_limit`, and `subagents`.
+
+Example:
+
+```yaml
+name: orchestrator
+type: agent
+provider: ollama
+model: qwen3:8b
+system_prompt: |
+  You are a concise, helpful orchestrator.
+subagents:
+  - researcher
+```
+
+Provider credentials remain provider SDK environment variables (for example
+`OPENAI_API_KEY` or `OLLAMA_HOST`); they are never stored in YAML. The legacy
+`HARNESS_*` environment variables remain available for the standalone
+`load_settings()` API, but the CLI uses the selected YAML definition.
 
 | Variable                 | Default                       | Description                                                        |
 | ------------------------ | ----------------------------- | ------------------------------------------------------------------ |
 | `HARNESS_PROVIDER`       | `ollama`                      | Connector selected from the provider registry                      |
-| `HARNESS_MODEL`          | `llama3.2`                    | Model name passed to the connector (Ollama tags like `qwen3:8b` are fine) |
+| `HARNESS_MODEL`          | `qwen3:8b`                    | Model name passed to the connector |
 | `HARNESS_TEMPERATURE`    | provider default              | Sampling temperature, `0.0`–`2.0`                                  |
 | `HARNESS_SYSTEM_PROMPT`  | built-in orchestrator prompt  | System prompt sent with every turn                                 |
 | `HARNESS_LOG_LEVEL`      | `INFO`                        | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                  |
@@ -166,7 +191,8 @@ paths.
 ```
 python -m harness
   └── harness.cli        argparse, REPL, one-shot mode, exit codes, sanitized errors
-        ├── harness.config     HARNESS_* env vars → validated Settings
+        ├── harness.agent_config  YAML files → validated agent catalog
+        ├── harness.config     legacy environment settings → validated Settings
         ├── harness.logging_setup  stderr logging + credential redaction filter
         ├── harness.models     Settings → connector registry → BaseChatModel
         │     └── harness.connectors  LLMConnector contract, registry, OllamaConnector
@@ -178,6 +204,10 @@ python -m harness
   is called, so the control flow stays inspectable and easy to test.
 - **Injected model.** `Orchestrator` accepts any `BaseChatModel`, which is what
   makes the suite offline and deterministic; it never imports a connector.
+- **YAML-defined agents.** Every file in `config/agents/` defines one agent;
+  subagent references are resolved and validated before model creation.
+- **Subagent tools.** Each referenced subagent is exposed to its parent as a
+  `delegate_to_<name>` tool and runs with its own YAML model and prompt.
 - **Provider isolation.** Only `harness.connectors` imports a provider SDK, and
   it does so lazily inside the connector; the factory resolves
   `HARNESS_PROVIDER` through the registry and hands back a `BaseChatModel`.
@@ -199,6 +229,7 @@ src/harness/
   __main__.py             python -m harness entry point
   cli.py                  argument parsing, REPL, one-shot mode
   config.py               environment configuration and validation
+  agent_config.py         YAML agent catalog, schema and graph validation
   connectors.py           LLMConnector contract, provider registry, Ollama connector
   logging_setup.py        logging configuration and redaction
   models.py               chat model factory (Settings → connector → BaseChatModel)

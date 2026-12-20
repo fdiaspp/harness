@@ -1,6 +1,6 @@
 ---
 name: harness-technical-spec
-description: Technical specification for the minimal LangGraph CLI harness with a single generic orchestrator agent, a pluggable LLM connector layer (Ollama by default), environment configuration, sanitized logging and offline tests.
+description: Technical specification for a YAML-configured LangGraph CLI harness with agents, subagents, a pluggable LLM connector layer, sanitized logging and offline tests.
 ---
 
 # Technical Specification: LangGraph CLI Harness
@@ -23,7 +23,7 @@ key) so that domain work can start immediately.
 - conversation memory held by an in-memory checkpointer keyed by `thread_id`;
 - an interactive CLI (`python -m harness`) with one-shot mode, `exit`/`quit`/EOF
   handling and sanitized error output;
-- strict, environment-only configuration (`HARNESS_*` plus `OLLAMA_HOST`);
+- strict YAML agent configuration under `config/agents/`, plus provider environment variables;
 - sanitized logging with credential redaction;
 - an offline test suite built on a fake `BaseChatModel` and fake provider SDKs.
 
@@ -398,14 +398,14 @@ BaseChatModel  ──▶ Orchestrator (graph never sees provider details)
 | Field | Type | Default | Constraint |
 | --- | --- | --- | --- |
 | `provider` | `str` | `ollama` | `[a-z][a-z0-9_-]*`, must be registered |
-| `model` | `str` | `llama3.2` | non-empty, no whitespace, provider-defined (tags allowed) |
+| `model` | `str` | `qwen3:8b` | non-empty, no whitespace, provider-defined (tags allowed) |
 | `temperature` | `float \| None` | `None` (provider default) | `0.0 ≤ x ≤ 2.0` |
 | `system_prompt` | `str` | built-in orchestrator prompt | may be empty |
 | `log_level` | `str` | `INFO` | one of DEBUG/INFO/WARNING/ERROR/CRITICAL |
 | `history_limit` | `int` | `40` | `≥ 0`, `0` = unlimited |
 | `recursion_limit` | `int` | `25` | `≥ 2` |
 
-`llama3.2` is only the documented fallback: the model is always operator
+`qwen3:8b` is only the documented fallback: the model is always operator
 selectable through `HARNESS_MODEL`, and no connector hardcodes a model.
 
 **Connector registry entry**
@@ -445,7 +445,7 @@ configuration or model-initialization error, `130` interrupted by `Ctrl-C`.
 | Variable | Default | Validation |
 | --- | --- | --- |
 | `HARNESS_PROVIDER` | `ollama` | lowercase identifier `[a-z][a-z0-9_-]*`, must be registered |
-| `HARNESS_MODEL` | `llama3.2` | non-empty string without whitespace |
+| `HARNESS_MODEL` | `qwen3:8b` | non-empty string without whitespace |
 | `HARNESS_TEMPERATURE` | unset | float in `[0.0, 2.0]` |
 | `HARNESS_SYSTEM_PROMPT` | built-in prompt | any string |
 | `HARNESS_LOG_LEVEL` | `INFO` | case-insensitive enum |
@@ -607,7 +607,7 @@ No long-running service, so no canary or blue/green step is required.
 
 1. *Preparation*: verify Python ≥ 3.11, `uv sync` succeeds, `uv run pytest`
    green, `uv run ruff check .` clean.
-2. *Local adoption*: developers start Ollama, `ollama pull llama3.2` (or their
+2. *Local adoption*: developers start Ollama, `ollama pull qwen3:8b` (or their
    preferred model), and run `uv run python -m harness` with `HARNESS_MODEL`
    and, if needed, `OLLAMA_HOST` set.
 3. *Promotion*: pin the repository tag; environments differ only by

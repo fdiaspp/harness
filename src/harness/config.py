@@ -21,7 +21,7 @@ ENV_PREFIX = "HARNESS_"
 
 DEFAULT_PROVIDER = "ollama"
 # Fallback only: the model is always operator-selectable through HARNESS_MODEL.
-DEFAULT_MODEL = "llama3.2"
+DEFAULT_MODEL = "qwen3:8b"
 DEFAULT_SYSTEM_PROMPT = (
     "You are a concise, helpful orchestrator agent. Understand the user's goal, "
     "answer directly when you can, and ask a focused clarifying question when the "

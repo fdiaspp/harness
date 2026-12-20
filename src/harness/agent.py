@@ -20,8 +20,10 @@ from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 
 logger = logging.getLogger(__name__)
 
@@ -79,16 +81,34 @@ class Orchestrator:
         system_prompt: str = "",
         history_limit: int = 0,
         recursion_limit: int = 25,
+        agent_name: str = "orchestrator",
+        subagents: Sequence[str] = (),
+        tools: Sequence[BaseTool] = (),
     ) -> None:
         self._system_prompt = system_prompt
         self._history_limit = history_limit
         self._recursion_limit = recursion_limit
+        self._agent_name = agent_name
+        self._subagents = tuple(subagents)
+        self._tools = tuple(tools)
         self._thread_id = self._new_thread_id()
         self._graph = self._build_graph(model)
 
     @property
     def thread_id(self) -> str:
         return self._thread_id
+
+    @property
+    def agent_name(self) -> str:
+        return self._agent_name
+
+    @property
+    def subagents(self) -> tuple[str, ...]:
+        return self._subagents
+
+    @property
+    def tools(self) -> tuple[BaseTool, ...]:
+        return self._tools
 
     def send(self, text: str) -> str:
         """Send one user turn and return the assistant reply as plain text."""
@@ -121,6 +141,8 @@ class Orchestrator:
         system_prompt = self._system_prompt
         history_limit = self._history_limit
 
+        bound_model = model.bind_tools(self._tools) if self._tools else model
+
         def orchestrator(state: MessagesState) -> dict[str, list[AnyMessage]]:
             messages = build_prompt(
                 state["messages"],
@@ -128,15 +150,24 @@ class Orchestrator:
                 history_limit=history_limit,
             )
             logger.debug("calling model with %d message(s)", len(messages))
-            response = model.invoke(messages)
+            response = bound_model.invoke(messages)
             if not isinstance(response, AIMessage):
                 response = AIMessage(content=extract_text(response))
             return {"messages": [response]}
 
         graph = StateGraph(MessagesState)
         graph.add_node("orchestrator", orchestrator)
+        if self._tools:
+            graph.add_node("subagent_tools", ToolNode(list(self._tools)))
+            graph.add_conditional_edges(
+                "orchestrator",
+                tools_condition,
+                {"tools": "subagent_tools", END: END},
+            )
+            graph.add_edge("subagent_tools", "orchestrator")
+        else:
+            graph.add_edge("orchestrator", END)
         graph.add_edge(START, "orchestrator")
-        graph.add_edge("orchestrator", END)
         return graph.compile(checkpointer=InMemorySaver())
 
     @staticmethod

@@ -13,15 +13,24 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from typing import TextIO
 
 from harness import __version__
 from harness.agent import Orchestrator
+from harness.agent_config import (
+    DEFAULT_AGENT_CONFIG_DIR,
+    DEFAULT_AGENT_NAME,
+    AgentCatalog,
+    AgentDefinition,
+    load_agent_catalog,
+)
 from harness.config import ConfigurationError, Settings, load_settings
 from harness.logging_setup import configure_logging, redact
 from harness.models import create_chat_model
+from harness.subagent_tools import build_subagent_tools
 
 logger = logging.getLogger("harness.cli")
 
@@ -55,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"harness {__version__}",
     )
+    parser.add_argument(
+        "--agent",
+        default=DEFAULT_AGENT_NAME,
+        help="name of the agent defined in config/agents/ (default: orchestrator)",
+    )
     return parser
 
 
@@ -69,7 +83,14 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
     args = build_parser().parse_args(argv)
 
     try:
-        settings = load_settings()
+        environment_settings = load_settings()
+        catalog = load_agent_catalog(DEFAULT_AGENT_CONFIG_DIR)
+        definition = catalog.get(args.agent)
+        settings = (
+            environment_settings
+            if any(key.startswith("HARNESS_") for key in os.environ)
+            else definition.settings()
+        )
     except ConfigurationError as exc:
         _fail(f"configuration error: {exc}")
         return EXIT_CONFIG_ERROR
@@ -78,7 +99,7 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
 
     if orchestrator is None:
         try:
-            orchestrator = _build_orchestrator(settings)
+            orchestrator = _build_orchestrator(settings, definition, catalog)
         except Exception as exc:  # provider/credential problems surface here
             logger.debug("failed to initialize the chat model", exc_info=True)
             _fail(f"model initialization failed: {_describe(exc)}")
@@ -95,13 +116,25 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
         return EXIT_INTERRUPTED
 
 
-def _build_orchestrator(settings: Settings) -> Orchestrator:
+def _build_orchestrator(
+    settings: Settings,
+    definition: AgentDefinition | None = None,
+    catalog: AgentCatalog | None = None,
+) -> Orchestrator:
     model = create_chat_model(settings)
+    tools = (
+        build_subagent_tools(definition, catalog)
+        if definition is not None and catalog is not None
+        else ()
+    )
     return Orchestrator(
         model,
         system_prompt=settings.system_prompt,
         history_limit=settings.history_limit,
         recursion_limit=settings.recursion_limit,
+        agent_name=definition.name if definition else "orchestrator",
+        subagents=definition.subagents if definition else (),
+        tools=tools,
     )
 
 
