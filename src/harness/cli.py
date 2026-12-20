@@ -1,0 +1,215 @@
+"""Command line interface for the harness.
+
+Two entry modes are supported:
+
+* interactive (default) - a small REPL that ends on ``exit``, ``quit`` or EOF;
+* one shot (``--prompt``) - a single turn printed to stdout, useful in scripts.
+
+Errors are reported as short sanitized lines on stderr; tracebacks are only
+emitted through the logger at ``DEBUG`` level.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from collections.abc import Sequence
+from typing import TextIO
+
+from harness import __version__
+from harness.agent import Orchestrator
+from harness.config import ConfigurationError, Settings, load_settings
+from harness.logging_setup import configure_logging, redact
+from harness.models import create_chat_model
+
+logger = logging.getLogger("harness.cli")
+
+EXIT_OK = 0
+EXIT_FAILURE = 1
+EXIT_CONFIG_ERROR = 2
+EXIT_INTERRUPTED = 130
+
+EXIT_COMMANDS = frozenset({"exit", "quit", ":q", "/exit", "/quit"})
+RESET_COMMANDS = frozenset({"reset", "/reset"})
+HELP_COMMANDS = frozenset({"help", "/help"})
+
+PROMPT = "you> "
+REPLY_PREFIX = "assistant> "
+MAX_ERROR_LENGTH = 300
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness",
+        description="Minimal LangGraph harness with one generic orchestrator agent.",
+    )
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        metavar="TEXT",
+        help="send a single prompt and print the reply, then exit",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"harness {__version__}",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None = None) -> int:
+    """CLI entry point.
+
+    ``orchestrator`` is a test seam: production callers leave it as ``None`` so
+    the model is built from the environment, while tests inject a fake-backed
+    orchestrator and never touch a provider.
+    """
+
+    args = build_parser().parse_args(argv)
+
+    try:
+        settings = load_settings()
+    except ConfigurationError as exc:
+        _fail(f"configuration error: {exc}")
+        return EXIT_CONFIG_ERROR
+
+    configure_logging(settings.log_level)
+
+    if orchestrator is None:
+        try:
+            orchestrator = _build_orchestrator(settings)
+        except Exception as exc:  # provider/credential problems surface here
+            logger.debug("failed to initialize the chat model", exc_info=True)
+            _fail(f"model initialization failed: {_describe(exc)}")
+            return EXIT_CONFIG_ERROR
+
+    try:
+        if args.prompt is not None:
+            return run_once(orchestrator, args.prompt)
+        return run_repl(orchestrator)
+    except KeyboardInterrupt:  # Ctrl-C is a normal way to leave the CLI
+        logger.info("interrupted by user")
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+        return EXIT_INTERRUPTED
+
+
+def _build_orchestrator(settings: Settings) -> Orchestrator:
+    model = create_chat_model(settings)
+    return Orchestrator(
+        model,
+        system_prompt=settings.system_prompt,
+        history_limit=settings.history_limit,
+        recursion_limit=settings.recursion_limit,
+    )
+
+
+def run_once(orchestrator: Orchestrator, prompt: str) -> int:
+    """Run a single turn and print the reply to stdout."""
+
+    text = prompt.strip()
+    if not text:
+        _fail("prompt is empty")
+        return EXIT_FAILURE
+
+    try:
+        reply = orchestrator.send(text)
+    except Exception as exc:
+        logger.debug("one-shot turn failed", exc_info=True)
+        _fail(f"request failed: {_describe(exc)}")
+        return EXIT_FAILURE
+
+    print(reply)
+    return EXIT_OK
+
+
+def run_repl(
+    orchestrator: Orchestrator,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+) -> int:
+    """Interactive loop; returns when the user exits or stdin reaches EOF."""
+
+    stdin = sys.stdin if stdin is None else stdin
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    interactive = bool(getattr(stdin, "isatty", lambda: False)())
+
+    logger.info("interactive session started (thread_id=%s)", orchestrator.thread_id)
+    if interactive:
+        stdout.write("Type a message, /help for commands, exit or Ctrl-D to quit.\n")
+        stdout.flush()
+
+    while True:
+        if interactive:
+            stdout.write(PROMPT)
+            stdout.flush()
+
+        line = stdin.readline()
+        if not line:  # EOF (Ctrl-D)
+            if interactive:
+                stdout.write("\n")
+            stdout.flush()
+            logger.info("interactive session ended by EOF")
+            return EXIT_OK
+
+        text = line.strip()
+        if not text:
+            continue
+
+        command = text.lower()
+        if command in EXIT_COMMANDS:
+            logger.info("interactive session ended by command")
+            return EXIT_OK
+        if command in RESET_COMMANDS:
+            orchestrator.reset()
+            _write_line(stdout, "conversation reset", interactive, prefix="")
+            continue
+        if command in HELP_COMMANDS:
+            for line_out in (
+                "  <message>   send a message to the orchestrator",
+                "  /reset      start a new conversation",
+                "  /help       show this help",
+                "  exit, quit  leave the session (Ctrl-D also works)",
+            ):
+                _write_line(stdout, line_out, interactive, prefix="")
+            continue
+
+        try:
+            reply = orchestrator.send(text)
+        except Exception as exc:
+            logger.debug("turn failed", exc_info=True)
+            stderr.write(f"error: {_describe(exc)}\n")
+            stderr.flush()
+            continue
+
+        _write_line(stdout, reply or "(empty reply)", interactive)
+
+
+def _write_line(
+    stdout: TextIO, text: str, interactive: bool, *, prefix: str = REPLY_PREFIX
+) -> None:
+    if interactive and prefix:
+        stdout.write(f"{prefix}{text}\n")
+    else:
+        stdout.write(f"{text}\n")
+    stdout.flush()
+
+
+def _describe(exc: BaseException) -> str:
+    """Return a short, redacted description safe to show to a user."""
+
+    message = redact(str(exc)).replace("\n", " ").strip()
+    if not message:
+        message = type(exc).__name__
+    if len(message) > MAX_ERROR_LENGTH:
+        message = f"{message[:MAX_ERROR_LENGTH]}..."
+    return message
+
+
+def _fail(message: str) -> None:
+    sys.stderr.write(f"{message}\n")
+    sys.stderr.flush()

@@ -1,0 +1,212 @@
+"""Tests for the CLI, using the fake model and in-memory streams."""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+from langchain_core.messages import HumanMessage
+
+from fake_model import FakeChatModel
+from harness import cli
+from harness.agent import Orchestrator
+from harness.config import Settings
+
+
+def _orchestrator(model: FakeChatModel) -> Orchestrator:
+    settings = Settings()
+    return Orchestrator(
+        model,
+        system_prompt=settings.system_prompt,
+        history_limit=settings.history_limit,
+        recursion_limit=settings.recursion_limit,
+    )
+
+
+def _run_repl(orchestrator: Orchestrator, stdin_text: str) -> tuple[int, str, str]:
+    stdin = io.StringIO(stdin_text)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    code = cli.run_repl(orchestrator, stdin=stdin, stdout=stdout, stderr=stderr)
+
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def test_repl_answers_then_exits_on_exit_command(fake_model: FakeChatModel) -> None:
+    fake_model.responses = ["hi there"]
+
+    code, stdout, stderr = _run_repl(_orchestrator(fake_model), "hello\nexit\n")
+
+    assert code == cli.EXIT_OK
+    assert stdout == "hi there\n"
+    assert stderr == ""
+
+
+@pytest.mark.parametrize("command", ["quit", "EXIT", "  Quit  ", "/quit", ":q"])
+def test_repl_exits_on_quit_variants(fake_model: FakeChatModel, command: str) -> None:
+    code, stdout, _ = _run_repl(_orchestrator(fake_model), f"{command}\n")
+
+    assert code == cli.EXIT_OK
+    assert stdout == ""
+
+
+def test_repl_exits_on_eof(fake_model: FakeChatModel) -> None:
+    fake_model.responses = ["last words"]
+
+    code, stdout, _ = _run_repl(_orchestrator(fake_model), "hello\n")
+
+    assert code == cli.EXIT_OK
+    assert stdout == "last words\n"
+
+
+def test_repl_ignores_blank_lines(fake_model: FakeChatModel) -> None:
+    fake_model.responses = ["ok"]
+
+    code, stdout, _ = _run_repl(_orchestrator(fake_model), "\n   \n\nhi\nquit\n")
+
+    assert code == cli.EXIT_OK
+    assert stdout == "ok\n"
+    assert len(fake_model.calls) == 1
+
+
+def test_repl_help_lists_commands(fake_model: FakeChatModel) -> None:
+    code, stdout, _ = _run_repl(_orchestrator(fake_model), "/help\nquit\n")
+
+    assert code == cli.EXIT_OK
+    assert "/reset" in stdout
+    assert fake_model.calls == []
+
+
+def test_repl_reset_starts_new_conversation(fake_model: FakeChatModel) -> None:
+    fake_model.responses = ["one", "two"]
+    orchestrator = _orchestrator(fake_model)
+
+    _run_repl(orchestrator, "first\n/reset\nsecond\nquit\n")
+
+    humans = [m.content for m in fake_model.last_prompt() if isinstance(m, HumanMessage)]
+    assert humans == ["second"]
+
+
+def test_repl_reports_errors_and_continues(fake_model: FakeChatModel) -> None:
+    fake_model.fail_with = "provider unavailable"
+    orchestrator = _orchestrator(fake_model)
+
+    code, stdout, stderr = _run_repl(orchestrator, "hello\nquit\n")
+
+    assert code == cli.EXIT_OK
+    assert stdout == ""
+    assert stderr.startswith("error: ")
+    assert "provider unavailable" in stderr
+
+
+def test_repl_redacts_secrets_from_error_output(
+    fake_model: FakeChatModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "sk-live-abcdef1234567890"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    fake_model.fail_with = f"401 invalid api key {secret}"
+
+    _, _, stderr = _run_repl(_orchestrator(fake_model), "hello\nquit\n")
+
+    assert secret not in stderr
+    assert "***" in stderr
+
+
+def test_run_once_prints_reply(fake_model: FakeChatModel) -> None:
+    fake_model.responses = ["single shot"]
+
+    assert cli.run_once(_orchestrator(fake_model), "  hi  ") == cli.EXIT_OK
+
+
+def test_run_once_rejects_empty_prompt(fake_model: FakeChatModel) -> None:
+    assert cli.run_once(_orchestrator(fake_model), "   ") == cli.EXIT_FAILURE
+
+
+def test_main_prompt_mode_uses_injected_orchestrator(
+    fake_model: FakeChatModel, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_model.responses = ["piped answer"]
+
+    code = cli.main(["--prompt", "hello"], orchestrator=_orchestrator(fake_model))
+
+    assert code == cli.EXIT_OK
+    assert capsys.readouterr().out == "piped answer\n"
+
+
+def test_main_interactive_mode_reads_stdin(
+    fake_model: FakeChatModel,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_model.responses = ["hi"]
+    monkeypatch.setattr("sys.stdin", io.StringIO("hello\nquit\n"))
+
+    code = cli.main([], orchestrator=_orchestrator(fake_model))
+
+    assert code == cli.EXIT_OK
+    assert capsys.readouterr().out == "hi\n"
+
+
+def test_main_reports_configuration_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HARNESS_TEMPERATURE", "hot")
+
+    code = cli.main([])
+
+    assert code == cli.EXIT_CONFIG_ERROR
+    assert "configuration error" in capsys.readouterr().err
+
+
+def test_main_reports_model_initialization_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A missing provider SDK surfaces during model construction, so the CLI must
+    # fail fast with a sanitized message instead of hanging or dumping a traceback.
+    def raise_import_error(settings: Settings) -> None:
+        raise ImportError("No module named 'langchain_ollama'")
+
+    monkeypatch.setattr(cli, "create_chat_model", raise_import_error)
+
+    code = cli.main(["--prompt", "hello"])
+
+    assert code == cli.EXIT_CONFIG_ERROR
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "model initialization failed" in captured.err
+
+
+def test_main_reports_unknown_provider(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HARNESS_PROVIDER", "nope")
+
+    code = cli.main(["--prompt", "hello"])
+
+    assert code == cli.EXIT_CONFIG_ERROR
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "model initialization failed" in captured.err
+    assert "unknown LLM provider" in captured.err
+
+
+def test_parser_exposes_version() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main(["--version"])
+
+    assert excinfo.value.code == 0
+
+
+def test_main_handles_keyboard_interrupt(
+    fake_model: FakeChatModel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class InterruptingStdin(io.StringIO):
+        def readline(self, *args: object, **kwargs: object) -> str:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr("sys.stdin", InterruptingStdin(""))
+
+    code = cli.main([], orchestrator=_orchestrator(fake_model))
+
+    assert code == cli.EXIT_INTERRUPTED
