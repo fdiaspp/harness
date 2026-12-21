@@ -15,6 +15,7 @@ import argparse
 import logging
 import os
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
@@ -130,12 +131,43 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
             server.server_close()
             store.close()
 
+    dashboard = None
+    try:
+        from harness.workflow import TaskStore, create_dashboard_server
+
+        database = Path(
+            os.environ.get(
+                "HARNESS_CHECKPOINT_PATH",
+                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
+            )
+        )
+        store = TaskStore(database)
+        try:
+            server = create_dashboard_server(store, port=args.dashboard_port)
+        except Exception:
+            store.close()
+            raise
+        thread = threading.Thread(
+            target=server.serve_forever, name="harness-dashboard", daemon=True
+        )
+        thread.start()
+        dashboard = (server, thread, store)
+        print(f"Task dashboard: http://127.0.0.1:{server.server_port}")
+    except Exception as exc:
+        logger.warning("could not start task dashboard: %s", _describe(exc))
+
     if orchestrator is None:
         try:
             orchestrator = _build_orchestrator(settings, definition, catalog)
         except Exception as exc:  # provider/credential problems surface here
             logger.debug("failed to initialize the chat model", exc_info=True)
             _fail(f"model initialization failed: {_describe(exc)}")
+            if dashboard is not None:
+                server, thread, store = dashboard
+                server.shutdown()
+                thread.join()
+                server.server_close()
+                store.close()
             return EXIT_CONFIG_ERROR
 
     try:
@@ -151,6 +183,12 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
         close = getattr(orchestrator, "close", None)
         if callable(close):
             close()
+        if dashboard is not None:
+            server, thread, store = dashboard
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            store.close()
 
 
 def _build_orchestrator(

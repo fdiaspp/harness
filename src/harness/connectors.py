@@ -138,6 +138,12 @@ def _validate_host(raw: str | None) -> str:
     if not host:
         return DEFAULT_OLLAMA_HOST
 
+    # Ollama commonly documents OLLAMA_HOST as host:port. Treat that form as
+    # HTTP, while preserving explicit schemes so unsupported or malformed URLs
+    # continue through validation unchanged.
+    if "://" not in host and not _has_explicit_scheme(host):
+        host = f"http://{host}"
+
     if not _is_http_url(host):
         raise ConfigurationError(
             f"{OLLAMA_HOST_ENV} must be an http(s) URL such as {DEFAULT_OLLAMA_HOST}"
@@ -145,7 +151,22 @@ def _validate_host(raw: str | None) -> str:
     return host
 
 
+def _has_explicit_scheme(value: str) -> bool:
+    """Return whether ``value`` begins with a URI scheme rather than host:port."""
+
+    if value.startswith("["):
+        return False
+    _, separator, remainder = value.partition(":")
+    if not separator:
+        return False
+    # A numeric suffix is the conventional host:port form (including IPv6
+    # literals); other colon forms are explicit schemes and must be validated.
+    return not remainder.isdigit()
+
+
 def _is_http_url(value: str) -> bool:
+    if any(character.isspace() for character in value):
+        return False
     try:
         parts = urlsplit(value)
         _ = parts.port  # raises ValueError for malformed ports

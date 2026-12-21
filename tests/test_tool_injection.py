@@ -171,6 +171,8 @@ def test_main_executes_tools_from_the_selected_agent(
     code = cli.main(["--prompt", "read the notes"])
 
     assert code == cli.EXIT_OK
-    assert capsys.readouterr().out == "done\n"
+    output = capsys.readouterr().out
+    assert "Task dashboard: http://127.0.0.1:" in output
+    assert output.endswith("done\n")
     tool_messages = [message for message in model.calls[1] if isinstance(message, ToolMessage)]
     assert tool_messages and "config wired" in str(tool_messages[0].content)

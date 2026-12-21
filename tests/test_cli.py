@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import urllib.error
+import urllib.request
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -131,7 +133,44 @@ def test_main_prompt_mode_uses_injected_orchestrator(
     code = cli.main(["--prompt", "hello"], orchestrator=_orchestrator(fake_model))
 
     assert code == cli.EXIT_OK
-    assert capsys.readouterr().out == "piped answer\n"
+    output = capsys.readouterr().out
+    assert "Task dashboard: http://127.0.0.1:" in output
+    assert output.endswith("piped answer\n")
+
+
+def test_main_starts_and_stops_dashboard_for_one_shot(
+    fake_model: FakeChatModel, monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:
+    from harness import workflow
+
+    created = []
+    original = workflow.create_dashboard_server
+
+    def create(store, *, port):
+        server = original(store, port=port)
+        created.append(server)
+        return server
+
+    monkeypatch.setattr(workflow, "create_dashboard_server", create)
+    monkeypatch.setenv("HARNESS_CHECKPOINT_PATH", str(tmp_path / "tasks.sqlite"))
+    fake_model.responses = ["done"]
+
+    code = cli.main(
+        ["--prompt", "hello", "--dashboard-port", "0"],
+        orchestrator=_orchestrator(fake_model),
+    )
+
+    output = capsys.readouterr().out
+    assert code == cli.EXIT_OK
+    assert len(created) == 1
+    url = next(
+        line.split(": ", 1)[1]
+        for line in output.splitlines()
+        if line.startswith("Task dashboard:")
+    )
+    assert url == f"http://127.0.0.1:{created[0].server_port}"
+    with pytest.raises(urllib.error.URLError):
+        urllib.request.urlopen(url + "/api/plans", timeout=1)
 
 
 def test_main_interactive_mode_reads_stdin(
@@ -145,7 +184,9 @@ def test_main_interactive_mode_reads_stdin(
     code = cli.main([], orchestrator=_orchestrator(fake_model))
 
     assert code == cli.EXIT_OK
-    assert capsys.readouterr().out == "hi\n"
+    output = capsys.readouterr().out
+    assert "Task dashboard: http://127.0.0.1:" in output
+    assert output.endswith("hi\n")
 
 
 def test_main_reports_configuration_errors(
@@ -173,7 +214,7 @@ def test_main_reports_model_initialization_failure(
 
     assert code == cli.EXIT_CONFIG_ERROR
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out.startswith("Task dashboard: http://127.0.0.1:")
     assert "model initialization failed" in captured.err
 
 
@@ -186,7 +227,7 @@ def test_main_reports_unknown_provider(
 
     assert code == cli.EXIT_CONFIG_ERROR
     captured = capsys.readouterr()
-    assert captured.out == ""
+    assert captured.out.startswith("Task dashboard: http://127.0.0.1:")
     assert "model initialization failed" in captured.err
     assert "unknown LLM provider" in captured.err
 

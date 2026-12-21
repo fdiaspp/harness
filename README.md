@@ -92,7 +92,7 @@ Provider credentials remain provider SDK environment variables (for example
 | `HARNESS_HISTORY_LIMIT`  | `40`                          | Max history messages sent to the model; `0` means unlimited        |
 | `HARNESS_RECURSION_LIMIT`| `25`                          | LangGraph super-step limit per turn (guards runaway graphs)        |
 | `HARNESS_CHECKPOINT_PATH` | `~/.local/share/harness/checkpoints.sqlite` | SQLite file used for durable LangGraph checkpoints |
-| `OLLAMA_HOST`            | `http://localhost:11434`      | Ollama base URL, read by the Ollama connector                      |
+| `OLLAMA_HOST`            | `http://localhost:11434`      | Ollama host or HTTP(S) base URL; bare `host:port` values use HTTP, explicit unsupported schemes are rejected |
 
 Provider credentials are **not** harness variables: they come from the provider
 SDK's own variables (for example `OPENAI_API_KEY`). The harness never reads,

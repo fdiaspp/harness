@@ -73,6 +73,22 @@ def test_ollama_host_is_read_from_environment(monkeypatch: pytest.MonkeyPatch) -
     assert OllamaConnector().host == "http://gpu-box:11434"
 
 
+@pytest.mark.parametrize(
+    ("configured_host", "expected_host"),
+    [
+        ("localhost:11434", "http://localhost:11434"),
+        ("10.0.0.2:11434/", "http://10.0.0.2:11434"),
+        ("  localhost:11434  ", "http://localhost:11434"),
+    ],
+)
+def test_ollama_host_adds_http_for_bare_environment_host(
+    monkeypatch: pytest.MonkeyPatch, configured_host: str, expected_host: str
+) -> None:
+    monkeypatch.setenv(OLLAMA_HOST_ENV, configured_host)
+
+    assert OllamaConnector().host == expected_host
+
+
 def test_blank_ollama_host_falls_back_to_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(OLLAMA_HOST_ENV, "   ")
 
@@ -90,8 +106,8 @@ def test_connector_reads_the_host_on_each_build(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(
     "host",
     [
-        "localhost:11434",
         "ftp://localhost:11434",
+        "ftp:localhost:11434",
         "http://",
         "not a url",
         "http://localhost:abc",
