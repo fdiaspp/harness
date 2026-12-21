@@ -22,13 +22,17 @@ retrievers, or additional graph nodes without untangling framework scaffolding.
 uv sync                 # creates .venv and installs runtime + dev dependencies
 ```
 
-`uv sync` installs the project in editable mode, so `harness` and
-`python -m harness` both work from the virtual environment:
+`uv sync` installs the project in editable mode. From the repository root, run
+the executable Bash entrypoint directly:
 
 ```bash
-uv run harness --version
-uv run python -m harness
+./harness --version
+./harness
 ```
+
+The script delegates to the Python CLI through `uv`, forwarding all arguments.
+If you add the repository root to `PATH`, you can call `harness` directly while
+in the repository root.
 
 Without `uv`:
 
