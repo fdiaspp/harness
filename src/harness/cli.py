@@ -16,6 +16,7 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TextIO
 
 from harness import __version__
@@ -70,6 +71,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_AGENT_NAME,
         help="name of the agent defined in config/agents/ (default: orchestrator)",
     )
+    parser.add_argument(
+        "--dashboard",
+        action="store_true",
+        help="serve the local read-only task dashboard and exit on Ctrl-C",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=8765,
+        help="localhost dashboard port (default: 8765)",
+    )
     return parser
 
 
@@ -98,6 +110,26 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
 
     configure_logging(settings.log_level)
 
+    if args.dashboard:
+        from harness.workflow import TaskStore, create_dashboard_server
+
+        database = Path(
+            os.environ.get(
+                "HARNESS_CHECKPOINT_PATH",
+                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
+            )
+        )
+        store = TaskStore(database)
+        server = create_dashboard_server(store, port=args.dashboard_port)
+        try:
+            print(f"Task dashboard: http://127.0.0.1:{server.server_port}")
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return EXIT_OK
+        finally:
+            server.server_close()
+            store.close()
+
     if orchestrator is None:
         try:
             orchestrator = _build_orchestrator(settings, definition, catalog)
@@ -115,6 +147,10 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
         sys.stderr.write("\n")
         sys.stderr.flush()
         return EXIT_INTERRUPTED
+    finally:
+        close = getattr(orchestrator, "close", None)
+        if callable(close):
+            close()
 
 
 def _build_orchestrator(

@@ -5,7 +5,7 @@ Design notes:
 * one node (``orchestrator``) keeps the graph honest: there is exactly one
   place where the model is called, which makes the control flow trivial to
   reason about and to test;
-* conversation memory lives in the graph, not in the CLI, through an in-memory
+* conversation memory lives in the graph, not in the CLI, through a SQLite
   checkpointer keyed by ``thread_id``;
 * the model is injected, so tests run against a fake model without network
   access or API keys;
@@ -17,14 +17,17 @@ Design notes:
 from __future__ import annotations
 
 import logging
+import os
+import sqlite3
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
@@ -98,6 +101,7 @@ class Orchestrator:
         agent_name: str = "orchestrator",
         subagents: Sequence[str] = (),
         tools: Sequence[BaseTool] = (),
+        checkpoint_path: str | Path | None = None,
     ) -> None:
         self._system_prompt = system_prompt
         self._history_limit = history_limit
@@ -106,7 +110,22 @@ class Orchestrator:
         self._subagents = tuple(subagents)
         self._tools = tuple(tools)
         self._thread_id = self._new_thread_id()
+        path = Path(
+            checkpoint_path
+            or os.environ.get(
+                "HARNESS_CHECKPOINT_PATH",
+                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
+            )
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._checkpoint_path = path
+        self._checkpoint_connection = sqlite3.connect(path, check_same_thread=False)
+        self._checkpointer = SqliteSaver(self._checkpoint_connection)
+        self._checkpointer.setup()
         self._graph = self._build_graph(model)
+        # Keep workflow rows and LangGraph checkpoints in one local database.
+        self._workflow_path = path
+        self._planner_model = model
 
     @property
     def thread_id(self) -> str:
@@ -127,6 +146,49 @@ class Orchestrator:
     def send(self, text: str) -> str:
         """Send one user turn and return the assistant reply as plain text."""
 
+        from harness.workflow import Coordinator, Planner, TaskStore, is_task_request
+
+        if is_task_request(text):
+            store = TaskStore(self._workflow_path)
+            try:
+                plan_id = Planner(self._planner_model, store).plan(text)
+
+                def execute(description: str, session_id: str) -> str:
+                    executor = Orchestrator(
+                        self._planner_model,
+                        system_prompt=self._system_prompt,
+                        history_limit=self._history_limit,
+                        recursion_limit=self._recursion_limit,
+                        checkpoint_path=self._checkpoint_path,
+                    )
+                    executor._thread_id = session_id
+                    try:
+                        return executor._send_turn(description)
+                    finally:
+                        executor.close()
+
+                def read_messages(session_id: str) -> list[dict[str, str]]:
+                    reader = Orchestrator(
+                        self._planner_model, checkpoint_path=self._checkpoint_path
+                    )
+                    try:
+                        return reader.get_messages(session_id)
+                    finally:
+                        reader.close()
+
+                plan = Coordinator(store, execute, read_messages).run(plan_id)
+                return "\n".join(
+                    f"{task['status']}: {task['description']}"
+                    + (f" — {task['result']}" if task["result"] else "")
+                    for task in plan["tasks"]
+                )
+            finally:
+                store.close()
+
+        return self._send_turn(text)
+
+    def _send_turn(self, text: str) -> str:
+        """Run one graph turn without task detection (used by task executors)."""
         result = self._graph.invoke(
             {"messages": [HumanMessage(content=text)]},
             config=self._config(),
@@ -144,6 +206,16 @@ class Orchestrator:
 
         self._thread_id = self._new_thread_id()
         logger.info("conversation reset (thread_id=%s)", self._thread_id)
+
+    def get_messages(self, thread_id: str | None = None) -> list[dict[str, str]]:
+        """Read persisted conversation messages through LangGraph's state API."""
+        snapshot = self._graph.get_state(
+            {"configurable": {"thread_id": thread_id or self._thread_id}}
+        )
+        return [
+            {"role": message.type, "content": extract_text(message)}
+            for message in snapshot.values.get("messages", [])
+        ]
 
     def _config(self) -> dict[str, Any]:
         return {
@@ -193,7 +265,11 @@ class Orchestrator:
         else:
             graph.add_edge("orchestrator", END)
         graph.add_edge(START, "orchestrator")
-        return graph.compile(checkpointer=InMemorySaver())
+        return graph.compile(checkpointer=self._checkpointer)
+
+    def close(self) -> None:
+        """Close the persistent checkpoint database."""
+        self._checkpoint_connection.close()
 
     @staticmethod
     def _new_thread_id() -> str:

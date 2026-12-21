@@ -87,6 +87,7 @@ Provider credentials remain provider SDK environment variables (for example
 | `HARNESS_LOG_LEVEL`      | `INFO`                        | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                  |
 | `HARNESS_HISTORY_LIMIT`  | `40`                          | Max history messages sent to the model; `0` means unlimited        |
 | `HARNESS_RECURSION_LIMIT`| `25`                          | LangGraph super-step limit per turn (guards runaway graphs)        |
+| `HARNESS_CHECKPOINT_PATH` | `~/.local/share/harness/checkpoints.sqlite` | SQLite file used for durable LangGraph checkpoints |
 | `OLLAMA_HOST`            | `http://localhost:11434`      | Ollama base URL, read by the Ollama connector                      |
 
 Provider credentials are **not** harness variables: they come from the provider
@@ -333,8 +334,22 @@ python -m harness
 - **Provider isolation.** Only `harness.connectors` imports a provider SDK, and
   it does so lazily inside the connector; the factory resolves
   `HARNESS_PROVIDER` through the registry and hands back a `BaseChatModel`.
-- **Graph-owned memory.** An `InMemorySaver` checkpointer keyed by `thread_id`
-  keeps conversation state inside LangGraph; `/reset` rotates the thread id.
+- **Durable graph-owned memory.** A SQLite `SqliteSaver` checkpointer keyed by
+  `thread_id` keeps conversation state inside LangGraph across process restarts;
+  `/reset` rotates the thread id without deleting old checkpoints. `close()`
+  closes the checkpointer connection for embedding applications.
+- **Task workflows.** Multi-step implementation/build requests are sent to the
+  configured model for JSON task decomposition. The SQLite workflow registry
+  validates dependency graphs, gives each task a stable executor session ID,
+  runs dependency-ready tasks, and persists claims, status, results, and reply
+  messages in the same database file as LangGraph checkpoints. Executors are
+  currently scheduled sequentially, even when multiple branches are ready.
+- **Local inspection.** `create_dashboard_server(store)` serves a read-only
+  task dependency graph, task details and executor messages. Run
+  `harness --dashboard` in a second terminal to serve it on
+  `127.0.0.1:8765` (or choose `--dashboard-port`). If the selected port is
+  occupied, it tries successive ports up to `65535`; only loopback bindings are
+  accepted. It refreshes from SQLite and does not provide mutation endpoints.
 - **Bounded prompts.** `build_prompt` applies `HARNESS_HISTORY_LIMIT` and
   advances the window to a human message so the model never receives a
   conversation truncated mid-exchange.
@@ -406,7 +421,12 @@ docs/technical-spec.md    implementation specification
   @register_tool(HTTP_GET)
   def build_http_get(context: ToolContext): ...
   ```
-- **Add persistence:** swap `InMemorySaver` for a durable checkpointer
+- **Checkpoint storage:** set `HARNESS_CHECKPOINT_PATH` to an application-owned,
+  writable SQLite path. Protect this file as conversation data; checkpoints are
+  not automatically expired or deleted.
+- **Workflow dashboard:** applications can start `create_dashboard_server` with
+  an open `TaskStore` to inspect plans. Keep it on loopback; it is intentionally
+  unauthenticated and must not be exposed on a network interface.
   (`langgraph-checkpoint-postgres`, `-sqlite`) in `Orchestrator._build_graph`.
 - **Add policy:** add a guard node before `orchestrator` for input validation
   and rate limiting.

@@ -20,7 +20,7 @@ key) so that domain work can start immediately.
 - a minimal LLM connector layer: an `LLMConnector` contract, a provider
   registry selected by `HARNESS_PROVIDER`, and an Ollama connector
   (`langchain-ollama`) as the default provider;
-- conversation memory held by an in-memory checkpointer keyed by `thread_id`;
+- durable conversation memory held by a SQLite checkpointer keyed by `thread_id`;
 - a per-call client context (`harness.context`) injected as its own
   `SystemMessage`: current working directory, UTC timestamp and
   `USER`/`USERNAME`, regenerated on every model invocation and kept out of graph
@@ -82,10 +82,8 @@ the scaffolding.
   add, not so they ship now).
 - Multi-agent routing, supervisor patterns, subgraphs, or human-in-the-loop
   interrupts.
-- Durable persistence (SQLite/Postgres checkpointers), resumable sessions, or
-  cross-process conversation history.
-- Streaming responses (token-level or event-level) and progress UIs.
-- A web API, HTTP server, or UI; the delivery surface is a CLI only.
+- PostgreSQL persistence, multi-user tenancy, or network-accessible services.
+- Token-level streaming responses.
 - Authentication/authorization, multi-tenancy, quotas, or billing.
 - Prompt evaluation, benchmarking, or guardrail/Moderation layers.
 - Container images, CI pipelines, and deployment automation (documented as
@@ -111,7 +109,10 @@ the scaffolding.
 - LLM connector layer: `LLMConnector` contract, `register_connector` registry,
   `get_connector` factory, `OllamaConnector` (default provider).
 - CLI surface: interactive REPL, `--prompt/-p` one-shot mode, `--version`,
-  commands `/reset`, `/help`, `exit`, `quit`, `:q`, `/exit`, `/quit`, EOF.
+  `--dashboard`, commands `/reset`, `/help`, `exit`, `quit`, `:q`, `/exit`,
+  `/quit`, EOF.
+- Local SQLite task planning/execution registry, LangGraph checkpoint persistence,
+  and a loopback-only read-only task dashboard.
 
 **Out of scope**
 
@@ -130,16 +131,17 @@ the scaffolding.
 4. `HARNESS_PROVIDER` names a registered connector (default `ollama`) and
    `HARNESS_MODEL` names a model that connector understands; the harness never
    hardcodes a provider-specific model.
-5. A single process serves a single user; conversations do not need to be
-   shared or resumed across restarts.
+5. A single process serves a single user. SQLite persists sessions and task
+   workflows across restarts; the local dashboard is a separate process.
 6. Terminal stdin is line-buffered; `Ctrl-D` produces EOF on `readline()`.
 7. Logs go to stderr, replies go to stdout, so shell pipelines stay clean.
 8. Provider errors surface as ordinary Python exceptions from
    `BaseChatModel.invoke`.
 9. The LangGraph runtime supports `StateGraph`, `MessagesState`,
-   `InMemorySaver` and `config={"configurable": {"thread_id": ...}}`
-   (LangGraph 1.x line, pinned `>=1.0,<2.0`).
-10. No regulatory or data-residency obligations apply to in-memory prompts.
+    `SqliteSaver` and `config={"configurable": {"thread_id": ...}}`
+    (LangGraph 1.x line, pinned `>=1.0,<2.0`).
+10. No regulatory or data-residency obligations apply to locally persisted
+    prompts and checkpoints.
 11. Tool file contents are UTF-8 text; binary files are rejected. The process
     runs with the OS user's filesystem permissions, and `filesystem.allowed_roots`
     is the additional application-level boundary.
@@ -195,7 +197,7 @@ process must not hang or prompt.
 
 **FR-13 — Orchestrator graph.** The graph contains exactly one node,
 `orchestrator`, with edges `START → orchestrator → END`, state type
-`MessagesState`, and an `InMemorySaver` checkpointer.
+`MessagesState`, and a SQLite `SqliteSaver` checkpointer keyed by `thread_id`.
 
 **FR-14 — System prompt.** When `HARNESS_SYSTEM_PROMPT` is non-empty, every
 model request starts with a `SystemMessage` carrying it; when empty, no system
@@ -344,6 +346,22 @@ including each iteration of the tool loop and each subagent delegation, and is
 never written to graph state. `harness.context.build_client_context` accepts
 `workdir`, `now` and `environ` for deterministic tests.
 
+**FR-37 — Durable sessions.** A local SQLite `SqliteSaver` persists LangGraph
+checkpoints by `thread_id`; `/reset` rotates the active thread without deleting
+earlier sessions.
+
+**FR-38 — Task planning.** Requests recognized as multi-step work are decomposed
+into validated JSON microtasks with dependencies. Invalid, cyclic or oversized
+plans are rejected before execution.
+
+**FR-39 — Task coordination.** Every task has a distinct executor session ID.
+The coordinator claims dependency-ready tasks, records status/results/messages,
+and allows later tasks to run only after their dependencies complete.
+
+**FR-40 — Local dashboard.** `harness --dashboard` serves a read-only task graph,
+task descriptions, states, claims, results and executor messages on loopback.
+Non-loopback binding is rejected.
+
 ## 7. Non-Functional Requirements
 
 | Attribute | Requirement |
@@ -353,9 +371,9 @@ never written to graph state. `harness.context.build_client_context` accepts
 | Determinism | Tests contain no sleeps, no wall-clock assertions, no network calls, and clear ambient `HARNESS_*`/credential/`OLLAMA_HOST` variables. |
 | Reliability | Invalid configuration and provider failures always produce a defined exit code (0/1/2/130) and never an unhandled traceback on stdout. |
 | Availability | Not applicable beyond process-level: no service, no uptime objective. |
-| Scalability | One process, one user, in-memory history bounded by `HARNESS_HISTORY_LIMIT`; memory growth is O(conversation length). |
+| Scalability | Local single-user SQLite persistence; dependency-ready task paths are currently executed sequentially. |
 | Security | No secrets in code or logs; credential redaction on every log record; no `eval`/`exec`; user input treated as data only. |
-| Privacy | Prompts and replies are never persisted to disk by the harness. |
+| Privacy | Prompts, replies and checkpoints are persisted locally in SQLite; the dashboard is loopback-only and has no mutation endpoints. |
 | Observability | Structured-enough stderr logs at INFO (session start/end, model init, reset) and DEBUG (prompt sizes, tracebacks); exit codes are stable and documented. |
 | Maintainability | One module per concern, ruff-clean (E,F,I,N,UP,B,C4,SIM,RUF), line length 100, no cyclic imports; the tool layer sits behind one registry and one `ToolContext`. |
 | Accessibility | Terminal output is plain ASCII/UTF-8 text with no colour dependency; commands are documented in `/help`. |
@@ -404,7 +422,7 @@ stdin ──▶ cli.run_repl ──▶ Orchestrator.send(text)
                            └─ return {"messages": [AIMessage]}
                               │
                               ▼
-                     InMemorySaver checkpoint (thread_id)
+                      SqliteSaver checkpoint (thread_id)
                               │
                               ▼
                         extract_text ──▶ stdout
@@ -539,7 +557,7 @@ tool implementation and shared runtime context.
 | --- | --- | --- |
 | `messages` | `list[AnyMessage]` | Reducer `add_messages`; append-only per thread, holds `HumanMessage`/`AIMessage`/`SystemMessage` |
 
-**Checkpoint storage (InMemorySaver)**
+**Checkpoint storage (SqliteSaver)**
 
 | Aspect | Decision |
 | --- | --- |
@@ -805,7 +823,7 @@ automatically — the user can resend the message.
 3. `create_chat_model(settings)` looks up `settings.provider` in the registry,
    instantiates the connector, lets it read provider environment (for example
    `OLLAMA_HOST`) and builds the `BaseChatModel`; `Orchestrator` compiles the
-   graph with `InMemorySaver` and a fresh `thread_id`.
+   graph with `SqliteSaver` and a fresh `thread_id`.
 4. `run_repl()` logs session start; if stdin is a TTY it prints the banner.
 5. For each line: EOF → exit 0; blank → skip; exit/quit command → exit 0;
    `/reset` → new `thread_id`; `/help` → print commands; otherwise →
@@ -1121,7 +1139,7 @@ while `../` and a delete without an approver are refused.
 - `connectors.py`: `LLMConnector`, registry, `OllamaConnector` (default).
 - `models.py`: `create_chat_model` over the connector registry.
 - `agent.py`: `build_prompt`, `extract_text`, `Orchestrator` with
-  `StateGraph(MessagesState)`, single `orchestrator` node, `InMemorySaver`.
+  `StateGraph(MessagesState)`, single `orchestrator` node, `SqliteSaver`.
 - `cli.py` and `__main__.py`: argparse, REPL, one-shot mode, exit codes.
 
 **Phase 2 — Tests (complete)**
@@ -1229,8 +1247,9 @@ touches the orchestrator node and the subagent delegation tool); 9 depends on 7
 ## 19. Executive Summary
 
 `harness` is a deliberately small LangGraph CLI: one `StateGraph` with one
-`orchestrator` node, an injected chat model, in-memory conversation memory keyed
-by thread id, a pluggable LLM connector layer (Ollama by default), an extensible
+`orchestrator` node, an injected chat model, SQLite conversation memory keyed
+by thread id, task planning and a loopback dashboard, a pluggable LLM connector
+layer (Ollama by default), an extensible
 filesystem tool layer with per-agent allowlists, text reads plus symlink-safe
 directory listing and default-deny deletion approval, strict
 `HARNESS_*`/`OLLAMA_HOST` configuration, sanitized stderr

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 
@@ -106,6 +108,42 @@ def test_reset_starts_a_new_thread(fake_model: FakeChatModel) -> None:
         for message in fake_model.last_prompt()
         if not isinstance(message, SystemMessage)
     ] == ["fresh"]
+
+
+def test_checkpoints_survive_orchestrator_restart(fake_model: FakeChatModel, tmp_path) -> None:
+    path = tmp_path / "checkpoints.sqlite"
+    first = Orchestrator(fake_model, checkpoint_path=path)
+    first.send("remember this")
+    thread_id = first.thread_id
+    first.close()
+
+    fake_model.responses = ["still remembered"]
+    second = Orchestrator(fake_model, checkpoint_path=path)
+    second._thread_id = thread_id
+    assert second.send("continue") == "still remembered"
+    prompt = fake_model.last_prompt()
+    assert any(
+        isinstance(message, HumanMessage) and message.content == "remember this"
+        for message in prompt
+    )
+    second.close()
+
+
+def test_task_request_invokes_planner_and_executor(fake_model: FakeChatModel, tmp_path) -> None:
+    fake_model.responses = [
+        '[{"id":"step","description":"Do first","dependencies":[]}]',
+        "step finished",
+    ]
+    path = tmp_path / "checkpoints.sqlite"
+    orchestrator = Orchestrator(fake_model, checkpoint_path=path)
+    try:
+        reply = orchestrator.send("Build a feature, then test it")
+        assert "completed: Do first" in reply
+    finally:
+        orchestrator.close()
+    with sqlite3.connect(path) as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+    assert {"checkpoints", "plans", "tasks"} <= tables
 
 
 def test_history_limit_applies_to_conversation(fake_model: FakeChatModel) -> None:
