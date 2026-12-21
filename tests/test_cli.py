@@ -13,6 +13,50 @@ from fake_model import FakeChatModel
 from harness import cli
 from harness.agent import Orchestrator
 from harness.config import Settings
+from harness.storage import checkpoint_path
+
+
+def test_checkpoint_path_uses_current_workdir_and_override(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HARNESS_CHECKPOINT_PATH", raising=False)
+    assert checkpoint_path() == tmp_path / ".harness" / "checkpoints.sqlite"
+    monkeypatch.setenv("HARNESS_CHECKPOINT_PATH", str(tmp_path / "custom.sqlite"))
+    assert checkpoint_path() == tmp_path / "custom.sqlite"
+
+
+def test_agent_config_dir_defaults_to_current_workdir(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HARNESS_AGENT_CONFIG_DIR", raising=False)
+
+    assert cli.agent_config_dir() == cli.DEFAULT_AGENT_CONFIG_DIR
+
+
+def test_agent_config_dir_uses_environment_override(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_AGENT_CONFIG_DIR", str(tmp_path))
+
+    assert cli.agent_config_dir() == tmp_path
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("yes", True), ("no", False)])
+def test_state_directory_confirmation(tmp_path, answer, expected, monkeypatch) -> None:
+    class TTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("builtins.input", lambda _prompt: answer)
+    database = tmp_path / ".harness" / "checkpoints.sqlite"
+    assert cli._confirm_state_directory(database, stdin=TTY("")) is expected
+    assert database.parent.exists() is expected
+
+
+def test_noninteractive_state_confirmation_refuses_without_creating(tmp_path) -> None:
+    database = tmp_path / ".harness" / "checkpoints.sqlite"
+    assert not cli._confirm_state_directory(database, stdin=io.StringIO(""))
+    assert not database.parent.exists()
 
 
 def _orchestrator(model: FakeChatModel) -> Orchestrator:
@@ -164,9 +208,7 @@ def test_main_starts_and_stops_dashboard_for_one_shot(
     assert code == cli.EXIT_OK
     assert len(created) == 1
     url = next(
-        line.split(": ", 1)[1]
-        for line in output.splitlines()
-        if line.startswith("Task dashboard:")
+        line.split(": ", 1)[1] for line in output.splitlines() if line.startswith("Task dashboard:")
     )
     assert url == f"http://127.0.0.1:{created[0].server_port}"
     with pytest.raises(urllib.error.URLError):

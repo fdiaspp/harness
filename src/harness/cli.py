@@ -32,6 +32,7 @@ from harness.agent_config import (
 from harness.config import ConfigurationError, Settings, load_settings
 from harness.logging_setup import configure_logging, redact
 from harness.models import create_chat_model
+from harness.storage import checkpoint_path
 from harness.subagent_tools import build_subagent_tools
 from harness.tools import ApprovalPolicy, AuditLog, build_agent_tools, deny_all
 
@@ -98,7 +99,7 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
 
     try:
         environment_settings = load_settings()
-        catalog = load_agent_catalog(DEFAULT_AGENT_CONFIG_DIR)
+        catalog = load_agent_catalog(agent_config_dir())
         definition = catalog.get(args.agent)
         settings = (
             environment_settings
@@ -111,15 +112,14 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
 
     configure_logging(settings.log_level)
 
+    database = checkpoint_path()
+    if not _confirm_state_directory(database, stdin=sys.stdin):
+        _fail(f"refusing to create Harness state at {database.parent}")
+        return EXIT_CONFIG_ERROR
+
     if args.dashboard:
         from harness.workflow import TaskStore, create_dashboard_server
 
-        database = Path(
-            os.environ.get(
-                "HARNESS_CHECKPOINT_PATH",
-                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
-            )
-        )
         store = TaskStore(database)
         server = create_dashboard_server(store, port=args.dashboard_port)
         try:
@@ -135,12 +135,6 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
     try:
         from harness.workflow import TaskStore, create_dashboard_server
 
-        database = Path(
-            os.environ.get(
-                "HARNESS_CHECKPOINT_PATH",
-                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
-            )
-        )
         store = TaskStore(database)
         try:
             server = create_dashboard_server(store, port=args.dashboard_port)
@@ -337,3 +331,27 @@ def _describe(exc: BaseException) -> str:
 def _fail(message: str) -> None:
     sys.stderr.write(f"{message}\n")
     sys.stderr.flush()
+
+
+def agent_config_dir() -> Path:
+    """Return the configured agent directory, defaulting to the current workdir."""
+    configured = os.environ.get("HARNESS_AGENT_CONFIG_DIR")
+    return Path(configured) if configured else DEFAULT_AGENT_CONFIG_DIR
+
+
+def _confirm_state_directory(database: Path, *, stdin: TextIO) -> bool:
+    """Create the default project state directory only after interactive consent."""
+    if database.parent.exists() or os.environ.get("HARNESS_CHECKPOINT_PATH"):
+        return True
+    if not bool(getattr(stdin, "isatty", lambda: False)()):
+        return False
+    try:
+        answer = input(
+            f"This workdir has no .harness environment. Create {database.parent}? [y/N] "
+        )
+    except (EOFError, OSError):
+        return False
+    if answer.strip().lower() not in {"y", "yes"}:
+        return False
+    database.parent.mkdir(parents=True, exist_ok=True)
+    return True

@@ -60,6 +60,9 @@ tools and filesystem tools without allowed roots fail fast with a sanitized
 message and exit code `2`.
 
 Use `--agent NAME` to select a definition. Without it, `orchestrator` is used.
+The config directory defaults to `./config/agents` relative to the current
+working directory. Set `HARNESS_AGENT_CONFIG_DIR` to load definitions from a
+different directory, for example when invoking a globally available command.
 Supported fields are `name`, `type`, `provider`, `model`, `temperature`,
 `system_prompt`, `log_level`, `history_limit`, `recursion_limit`, `subagents`,
 `tools` and `filesystem.allowed_roots`.
@@ -91,13 +94,20 @@ Provider credentials remain provider SDK environment variables (for example
 | `HARNESS_LOG_LEVEL`      | `INFO`                        | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                  |
 | `HARNESS_HISTORY_LIMIT`  | `40`                          | Max history messages sent to the model; `0` means unlimited        |
 | `HARNESS_RECURSION_LIMIT`| `25`                          | LangGraph super-step limit per turn (guards runaway graphs)        |
-| `HARNESS_CHECKPOINT_PATH` | `~/.local/share/harness/checkpoints.sqlite` | SQLite file used for durable LangGraph checkpoints |
+| `HARNESS_CHECKPOINT_PATH` | `<workdir>/.harness/checkpoints.sqlite` | SQLite file used for durable LangGraph checkpoints and task workflows |
 | `OLLAMA_HOST`            | `http://localhost:11434`      | Ollama host or HTTP(S) base URL; bare `host:port` values use HTTP, explicit unsupported schemes are rejected |
 
 Provider credentials are **not** harness variables: they come from the provider
 SDK's own variables (for example `OPENAI_API_KEY`). The harness never reads,
 prints or logs them, and a redaction filter masks their values if they ever
 appear in a log record or error message.
+
+By default, durable state is stored in the current working directory's
+`.harness/checkpoints.sqlite`. When `.harness` does not exist, an interactive
+CLI asks before creating it; answering anything other than `y`/`yes` refuses
+startup. Non-interactive stdin refuses to create a missing project environment.
+Set `HARNESS_CHECKPOINT_PATH` to opt into an explicit location; this override is
+shared by the agent and dashboard.
 
 ### Client context
 

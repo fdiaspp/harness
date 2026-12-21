@@ -167,6 +167,7 @@ def test_main_executes_tools_from_the_selected_agent(
     monkeypatch.setattr(cli, "create_chat_model", lambda settings: model)
     # Agent-relative paths resolve from the process cwd; make it deterministic.
     monkeypatch.chdir(tmp_path)
+    (tmp_path / ".harness").mkdir()
 
     code = cli.main(["--prompt", "read the notes"])
 

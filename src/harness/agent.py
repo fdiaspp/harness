@@ -17,7 +17,6 @@ Design notes:
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
@@ -32,6 +31,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from harness.context import build_client_context
+from harness.storage import checkpoint_path as resolve_checkpoint_path
 
 logger = logging.getLogger(__name__)
 
@@ -110,13 +110,7 @@ class Orchestrator:
         self._subagents = tuple(subagents)
         self._tools = tuple(tools)
         self._thread_id = self._new_thread_id()
-        path = Path(
-            checkpoint_path
-            or os.environ.get(
-                "HARNESS_CHECKPOINT_PATH",
-                Path.home() / ".local" / "share" / "harness" / "checkpoints.sqlite",
-            )
-        )
+        path = Path(checkpoint_path) if checkpoint_path is not None else resolve_checkpoint_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         self._checkpoint_path = path
         self._checkpoint_connection = sqlite3.connect(path, check_same_thread=False)
