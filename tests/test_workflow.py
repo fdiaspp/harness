@@ -8,7 +8,14 @@ from urllib.error import HTTPError
 
 import pytest
 
-from harness.workflow import Coordinator, TaskStore, create_dashboard_server, is_task_request
+from fake_model import FakeChatModel
+from harness.workflow import (
+    Coordinator,
+    Planner,
+    TaskStore,
+    create_dashboard_server,
+    is_task_request,
+)
 
 
 def test_dashboard_uses_next_port_when_initial_port_is_occupied(tmp_path) -> None:
@@ -41,6 +48,12 @@ def test_dashboard_skips_consecutive_occupied_ports(tmp_path) -> None:
 def test_task_request_detection() -> None:
     assert is_task_request("Build the feature, then add tests")
     assert not is_task_request("What time is it?")
+    assert is_task_request("estou usando o harness e tentando planejar um projeto simples")
+    assert is_task_request("Quero criar uma aplicação simples")
+    assert not is_task_request("O que significa planejamento?")
+    assert not is_task_request("Como explicar a relação entre Rust e SQLite?")
+    assert is_task_request("cria um plano pra isso")
+    assert is_task_request("Create a plan for this")
 
 
 def test_store_and_coordinator_persist_dependency_execution(tmp_path) -> None:
@@ -81,6 +94,77 @@ def test_plan_rejects_cycles_and_unknown_dependencies(tmp_path) -> None:
         )
     with pytest.raises(ValueError, match="does not exist"):
         store.create_plan("bad", [{"id": "a", "description": "A", "dependencies": ["missing"]}])
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        '```json\n[{"id":"task-1","description":"Write tests","dependencies":[]}]\n```',
+        '{"tasks":[{"id":"task-1","description":"Ship feature","dependencies":[]}]}',
+    ],
+)
+def test_planner_normalizes_fenced_and_structured_outputs_and_reopens(tmp_path, output) -> None:
+    path = tmp_path / "planner.sqlite"
+    store = TaskStore(path)
+    plan_id = Planner(FakeChatModel(responses=[output]), store).plan("Build it")
+    stored = store.get_plan(plan_id)
+    assert stored["raw_output"] == output
+    assert stored["tasks"][0]["description"] in {"Write tests", "Ship feature"}
+    store.close()
+    reopened = TaskStore(path)
+    assert len(reopened.plans()) == 1
+    assert reopened.get_plan(plan_id)["tasks"][0]["label"] == "task-1"
+    reopened.close()
+
+
+def test_malformed_model_output_is_durably_visible(tmp_path) -> None:
+    path = tmp_path / "planner.sqlite"
+    store = TaskStore(path)
+    output = "Here is a plan: {not-json}"
+    with pytest.raises(ValueError):
+        Planner(FakeChatModel(responses=[output]), store).plan("Build it")
+    store.close()
+    reopened = TaskStore(path)
+    plan = reopened.plans()[0]
+    assert plan["request"] == "Build it"
+    assert plan["raw_output"] == output
+    assert plan["planning_error"]
+    assert plan["tasks"] == []
+    reopened.close()
+
+
+def test_model_failure_still_leaves_a_durable_plan_record(tmp_path) -> None:
+    path = tmp_path / "planner.sqlite"
+    store = TaskStore(path)
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        Planner(FakeChatModel(fail_with="provider unavailable"), store).plan("Build it")
+    store.close()
+
+    reopened = TaskStore(path)
+    plan = reopened.plans()[0]
+    assert plan["request"] == "Build it"
+    assert plan["raw_output"] is None
+    assert "provider unavailable" in plan["planning_error"]
+    reopened.close()
+
+
+def test_planner_extracts_json_after_explanatory_text(tmp_path) -> None:
+    path = tmp_path / "planner.sqlite"
+    store = TaskStore(path)
+    output = (
+        "Here is the plan:\n"
+        '[{"id":"task-1","description":"Create SQLite schema","dependencies":[]}]'
+    )
+    plan_id = Planner(FakeChatModel(responses=[output]), store).plan("Build it")
+    assert store.get_plan(plan_id)["tasks"][0]["description"] == "Create SQLite schema"
+    store.close()
+
+
+def test_task_store_rejects_malformed_task_fields(tmp_path) -> None:
+    store = TaskStore(tmp_path / "validation.sqlite")
+    with pytest.raises(ValueError):
+        store.create_plan("request", [{"id": [], "description": "Task"}])
     store.close()
 
 

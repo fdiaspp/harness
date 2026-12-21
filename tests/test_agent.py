@@ -137,7 +137,7 @@ def test_task_request_invokes_planner_and_executor(fake_model: FakeChatModel, tm
     path = tmp_path / "checkpoints.sqlite"
     orchestrator = Orchestrator(fake_model, checkpoint_path=path)
     try:
-        reply = orchestrator.send("Build a feature, then test it")
+        reply = orchestrator.send("cria um plano pra isso")
         assert "completed: Do first" in reply
     finally:
         orchestrator.close()

@@ -34,12 +34,33 @@ The script delegates to the Python CLI through `uv`, forwarding all arguments.
 If you add the repository root to `PATH`, you can call `harness` directly while
 in the repository root.
 
+The OpenTUI client is the default interactive experience:
+
+```bash
+./harness
+```
+
+If Bun is missing on Linux or macOS, Harness downloads the official installer
+from `https://bun.sh/install`, displays the downloaded source, URL, size and
+SHA-256 digest, and requires an interactive yes before executing the temporary
+script with `bash` as the current user (never with `sudo`). Review the source
+and installer behavior before consenting. Other platforms require manual Bun
+installation.
+Launcher resolution checks an executable `bun` on `PATH` first, then the
+executable `~/.bun/bin/bun` fallback. A missing or non-executable fallback is
+treated as missing Bun and cannot be used to launch the TUI.
+If TUI packages are missing, Harness separately asks before running
+`bun install --frozen-lockfile` in `tui/`; this uses the checked-in lockfile.
+Use `./harness --cli` to launch the Python REPL instead.
+The TUI starts a loopback-only Harness API process and stops it when the TUI
+exits.
+
 Without `uv`:
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
-python -m harness
+python -m harness --cli
 ```
 
 To keep local settings in a file, copy `.env.example` to `.env` and export it
@@ -48,7 +69,7 @@ before running; the harness reads the process environment only and never loads
 
 ```bash
 set -a; . ./.env; set +a
-uv run python -m harness
+uv run python -m harness --cli
 ```
 
 ## Configuration
@@ -250,7 +271,7 @@ HARNESS_PROVIDER=myprovider HARNESS_MODEL=some-model uv run python -m harness
 Interactive session:
 
 ```bash
-uv run python -m harness
+uv run python -m harness --cli
 ```
 
 ```
@@ -356,14 +377,30 @@ python -m harness
   configured model for JSON task decomposition. The SQLite workflow registry
   validates dependency graphs, gives each task a stable executor session ID,
   runs dependency-ready tasks, and persists claims, status, results, and reply
-  messages in the same database file as LangGraph checkpoints. Executors are
+  messages in the same database file as LangGraph checkpoints. The request and
+  raw planner output are stored before parsing; malformed plans and planner
+  errors remain visible in the task monitor for inspection. Executors are
   currently scheduled sequentially, even when multiple branches are ready.
 - **Local inspection.** `create_dashboard_server(store)` serves a read-only
   task dependency graph, task details and executor messages. Run
   `harness --dashboard` in a second terminal to serve it on
   `127.0.0.1:8765` (or choose `--dashboard-port`). If the selected port is
   occupied, it tries successive ports up to `65535`; only loopback bindings are
-  accepted. It refreshes from SQLite and does not provide mutation endpoints.
+   accepted. It refreshes from SQLite and does not provide mutation endpoints.
+- **OpenTUI terminal client.** The optional TypeScript client in `tui/` uses
+  OpenTUI and talks to the unchanged Python/LangGraph runtime through a
+  loopback-only JSON API. Install the Python project and TUI dependencies, then
+   run `harness` (or `./harness` from the repository root); this is the default
+   interactive mode. Use `--cli` for the Python REPL. Bun bootstrap and TUI
+   dependency installation each require explicit interactive consent.
+   The
+  client starts `harness --api --api-port 0`, reads the selected port from the
+  `HARNESS_API_URL` startup line, and terminates the API child on exit. Turns
+  are serialized because the conversation thread is shared. `GET /api/state`
+  exposes persisted messages and workflow plans;
+  `POST /api/turn` accepts `{ "prompt": "..." }`. Current progress is a
+  working indicator plus persisted plan/task state; token-level model/tool
+  events are not streamed yet.
 - **Bounded prompts.** `build_prompt` applies `HARNESS_HISTORY_LIMIT` and
   advances the window to a human message so the model never receives a
   conversation truncated mid-exchange.

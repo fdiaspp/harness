@@ -21,8 +21,29 @@ from langchain_core.messages import HumanMessage
 
 def is_task_request(text: str) -> bool:
     """Detect requests likely to benefit from a persisted multi-step plan."""
-    return len(re.findall(r";|\b(?:then|after that|also|and)\b", text, re.I)) >= 1 or bool(
-        re.search(r"\b(?:implement|build|create|migrate|refactor)\b.{20,}", text, re.I)
+    # Plan requests are explicit intent even when phrased as a short command
+    # (for example, "cria um plano pra isso") rather than an implementation ask.
+    plan_request = (
+        r"\b(?:create|make|write|draft)\s+(?:a\s+)?plan\b|"
+        r"\b(?:criar|crie|cria|faça|faca|monta|monte|elabore)\s+"
+        r"(?:um\s+|o\s+)?(?:plano|planejamento)\b|"
+        r"\bplaneje(?:m)?\s+(?:um\s+)?plano\b"
+    )
+    if re.search(plan_request, text, re.I):
+        return True
+    task_verbs = (
+        r"implement|build|create|migrate|refactor|"
+        r"planejar|planeje|planeja|planejem|planejamento|"
+        r"implementar|implemente|implementei|construir|construa|"
+        r"criar|crie|desenvolver|desenvolva|"
+        r"adicionar|adicione|corrigir|corrija|"
+        r"organizar|organize|configurar|configure|"
+        r"fazer|faça|montar|monte"
+    )
+    conjunctions = r";|\b(?:then|after that|also|and)\b"
+    return bool(
+        re.search(conjunctions, text, re.I)
+        or re.search(rf"\b(?:{task_verbs})\b.{{8,}}", text, re.I)
     )
 
 
@@ -41,7 +62,8 @@ class TaskStore:
             """
             CREATE TABLE IF NOT EXISTS plans (
               id TEXT PRIMARY KEY, request TEXT NOT NULL,
-              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              raw_output TEXT, planning_error TEXT
             );
             CREATE TABLE IF NOT EXISTS tasks (
               id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
@@ -52,6 +74,11 @@ class TaskStore:
             );
             """
         )
+        plan_columns = {row["name"] for row in self._db.execute("PRAGMA table_info(plans)")}
+        if "raw_output" not in plan_columns:
+            self._db.execute("ALTER TABLE plans ADD COLUMN raw_output TEXT")
+        if "planning_error" not in plan_columns:
+            self._db.execute("ALTER TABLE plans ADD COLUMN planning_error TEXT")
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(tasks)")}
         if "claimed_at" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN claimed_at TEXT")
@@ -64,7 +91,10 @@ class TaskStore:
 
     def create_plan(self, request: str, tasks: Sequence[Mapping[str, Any]]) -> str:
         plan_id = uuid4().hex
-        ids = {str(task["id"]) for task in tasks}
+        if not isinstance(request, str) or not request.strip():
+            raise ValueError("Plan request must not be empty")
+        self._validate_tasks(tasks)
+        ids = {task["id"] for task in tasks}
         if not ids or len(ids) != len(tasks):
             raise ValueError("Plan must contain uniquely identified tasks")
         for task in tasks:
@@ -94,6 +124,67 @@ class TaskStore:
                     ),
                 )
         return plan_id
+
+    def begin_plan(self, request: str, raw_output: str | None = None) -> str:
+        plan_id = uuid4().hex
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO plans(id, request, raw_output) VALUES (?, ?, ?)",
+                (plan_id, request, raw_output),
+            )
+        return plan_id
+
+    def save_raw_output(self, plan_id: str, raw_output: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE plans SET raw_output=? WHERE id=?",
+                (raw_output, plan_id),
+            )
+
+    @staticmethod
+    def _validate_tasks(tasks: Sequence[Mapping[str, Any]]) -> None:
+        if not isinstance(tasks, Sequence) or isinstance(tasks, (str, bytes)) or not tasks:
+            raise ValueError("Plan must contain uniquely identified tasks")
+        if any(not isinstance(task, Mapping) for task in tasks):
+            raise ValueError("Each task must be an object")
+        ids = [task.get("id") for task in tasks]
+        if any(not isinstance(task_id, str) or not task_id.strip() for task_id in ids):
+            raise ValueError("Task ids must be non-empty strings")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Plan must contain uniquely identified tasks")
+        for task in tasks:
+            if not isinstance(task.get("description"), str) or not task["description"].strip():
+                raise ValueError("Task descriptions must not be empty")
+            dependencies = task.get("dependencies", [])
+            if not isinstance(dependencies, list) or not all(
+                isinstance(item, str) for item in dependencies
+            ):
+                raise ValueError("Task dependencies must be a list of task ids")
+            if set(dependencies) - set(ids):
+                raise ValueError("Task dependency does not exist")
+        TaskStore._assert_acyclic(tasks)
+
+    def attach_tasks(self, plan_id: str, tasks: Sequence[Mapping[str, Any]]) -> None:
+        self._validate_tasks(tasks)
+        with self._lock, self._db:
+            if self._db.execute("SELECT 1 FROM plans WHERE id=?", (plan_id,)).fetchone() is None:
+                raise KeyError(plan_id)
+            for task in tasks:
+                self._db.execute(
+                    "INSERT INTO tasks(id, plan_id, description, dependencies, status, session_id) "
+                    "VALUES (?, ?, ?, ?, 'pending', ?)",
+                    (
+                        f"{plan_id}:{task['id']}",
+                        plan_id,
+                        task["description"],
+                        json.dumps([f"{plan_id}:{item}" for item in task.get("dependencies", [])]),
+                        f"executor-{uuid4().hex}",
+                    ),
+                )
+
+    def fail_plan(self, plan_id: str, error: str) -> None:
+        with self._lock, self._db:
+            self._db.execute("UPDATE plans SET planning_error=? WHERE id=?", (error, plan_id))
 
     @staticmethod
     def _assert_acyclic(tasks: Sequence[Mapping[str, Any]]) -> None:
@@ -126,6 +217,8 @@ class TaskStore:
             "id": plan["id"],
             "request": plan["request"],
             "created_at": plan["created_at"],
+            "raw_output": plan["raw_output"],
+            "planning_error": plan["planning_error"],
             "tasks": [
                 {
                     **dict(row),
@@ -187,24 +280,69 @@ class Planner:
         self.model, self.store = model, store
 
     def plan(self, request: str) -> str:
-        response = self.model.invoke(
-            [
-                HumanMessage(
-                    content=(
-                        "Decompose the user request into small executable tasks. Return only JSON "
-                        'array: [{"id":"task-1","description":"...","dependencies":[]}]. '
-                        "Dependencies refer to task ids. Request: " + request
+        plan_id = self.store.begin_plan(request)
+        try:
+            response = self.model.invoke(
+                [
+                    HumanMessage(
+                        content=(
+                            "Decompose the user request into small executable tasks. Return only JSON "
+                            'array: [{"id":"task-1","description":"...","dependencies":[]}]. '
+                            "Dependencies refer to task ids. Request: " + request
+                        )
                     )
-                )
-            ]
-        )
-        content = response.content
-        if not isinstance(content, str):
-            raise ValueError("Planner response must be text")
-        tasks = json.loads(content)
-        if not isinstance(tasks, list) or len(tasks) > 50:
-            raise ValueError("Planner must return a task array of at most 50 items")
-        return self.store.create_plan(request, tasks)
+                ]
+            )
+            content = response.content
+            raw = (
+                content
+                if isinstance(content, str)
+                else json.dumps(content, ensure_ascii=False, default=str)
+            )
+            self.store.save_raw_output(plan_id, raw)
+            text = self._text_content(content)
+            fenced = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.I | re.S)
+            if fenced:
+                text = fenced.group(1).strip()
+            else:
+                text = text.strip()
+                if text[:1] not in "[{":
+                    starts = [
+                        position for position in (text.find("["), text.find("{")) if position >= 0
+                    ]
+                    if starts:
+                        start = min(starts)
+                        end = max(text.rfind("]"), text.rfind("}"))
+                        if end > start:
+                            text = text[start : end + 1]
+            parsed = json.loads(text)
+            tasks = parsed.get("tasks") if isinstance(parsed, dict) else parsed
+            if not isinstance(tasks, list) or len(tasks) > 50:
+                raise ValueError("Planner must return a task array of at most 50 items")
+            self.store.attach_tasks(plan_id, tasks)
+            return plan_id
+        except Exception as exc:
+            self.store.fail_plan(plan_id, f"{type(exc).__name__}: {exc}")
+            raise
+
+    @staticmethod
+    def _text_content(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, Mapping):
+            if isinstance(content.get("text"), str):
+                return content["text"]
+            return json.dumps(content, ensure_ascii=False, default=str)
+        if isinstance(content, list):
+            chunks = []
+            for part in content:
+                if isinstance(part, str):
+                    chunks.append(part)
+                elif isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                    chunks.append(part["text"])
+            if chunks:
+                return "\n".join(chunks)
+        raise ValueError("Planner response must contain text")
 
 
 class Coordinator:
@@ -299,8 +437,10 @@ return '<g><rect x="'+(p.x-90)+'" y="'+(p.y-22)+'" width="180" height="44" rx="8
 '<text x="'+p.x+'" y="'+(p.y+5)+'" text-anchor="middle" font-size="13">'+esc(t.label)+': '+esc(t.status)+'</text></g>'});
 return '<svg class=graph viewBox="0 0 '+w+' '+h+'" role=img aria-label="Task dependency graph"><defs><marker id=arrow markerWidth=8 markerHeight=8 refX=7 refY=3 orient=auto><path d="M0,0 L0,6 L8,3 z" fill="#8997a2"/></marker></defs>'+edges.join('')+nodes.join('')+'</svg>'}
 async function refresh(){const plans=await (await fetch('/api/plans')).json();
-document.querySelector('#plans').innerHTML=plans.map(p=>'<section class=plan><h2>'+esc(p.request)+'</h2><p class=muted>Plan '+esc(p.id)+'</p>'+
-graph(p.tasks)+'<div class=tasks>'+p.tasks.map(t=>'<article class="task '+esc(t.status)+'"><strong>'+esc(t.label)+'. '+esc(t.description)+'</strong><p>Status: '+esc(t.status)+
+ document.querySelector('#plans').innerHTML=plans.map(p=>'<section class=plan><h2>'+esc(p.request)+'</h2><p class=muted>Plan '+esc(p.id)+'</p>'+
+ (p.planning_error?'<p class=failed>Planning error: '+esc(p.planning_error)+'</p>':'')+
+ '<details><summary>Planner output</summary><pre>'+esc(p.raw_output||'No planner output received yet')+'</pre></details>'+
+ graph(p.tasks)+'<div class=tasks>'+p.tasks.map(t=>'<article class="task '+esc(t.status)+'"><strong>'+esc(t.label)+'. '+esc(t.description)+'</strong><p>Status: '+esc(t.status)+
 '<br>Collected by: '+esc(t.claimed_by||'Not collected')+'<br>Depends on: '+esc(t.dependency_labels.join(', ')||'None')+
 '</p><details><summary>Result and session messages</summary><pre>'+esc(t.result||'No result')+'</pre>'+
 (t.messages||[]).map(m=>'<p><b>'+esc(m.role)+'</b><br>'+esc(m.content)+'</p>').join('')+'</details></article>').join('')+

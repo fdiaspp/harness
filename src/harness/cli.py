@@ -2,7 +2,7 @@
 
 Two entry modes are supported:
 
-* interactive (default) - a small REPL that ends on ``exit``, ``quit`` or EOF;
+* interactive (``--cli``) - a small REPL that ends on ``exit``, ``quit`` or EOF;
 * one shot (``--prompt``) - a single turn printed to stdout, useful in scripts.
 
 Errors are reported as short sanitized lines on stderr; tracebacks are only
@@ -12,10 +12,16 @@ emitted through the logger at ``DEBUG`` level.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
@@ -84,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=8765,
         help="localhost dashboard port (default: 8765)",
     )
+    parser.add_argument("--api", action="store_true", help="serve the local conversation API")
+    parser.add_argument("--cli", action="store_true", help="use the Python REPL instead of the TUI")
+    parser.add_argument(
+        "--api-port", type=int, default=0, help="API port (0 selects an available port)"
+    )
     return parser
 
 
@@ -96,6 +107,9 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
     """
 
     args = build_parser().parse_args(argv)
+
+    if not args.cli and not args.api and not args.dashboard and args.prompt is None:
+        return launch_tui()
 
     try:
         environment_settings = load_settings()
@@ -111,6 +125,54 @@ def main(argv: Sequence[str] | None = None, *, orchestrator: Orchestrator | None
         return EXIT_CONFIG_ERROR
 
     configure_logging(settings.log_level)
+
+    if args.api:
+        from harness.local_api import create_api_server
+        from harness.workflow import TaskStore, create_dashboard_server
+
+        if orchestrator is None:
+            orchestrator = _build_orchestrator(settings, definition, catalog)
+        database = checkpoint_path()
+        if not _confirm_state_directory(database, stdin=sys.stdin):
+            _fail(f"refusing to create Harness state at {database.parent}")
+            close = getattr(orchestrator, "close", None)
+            if callable(close):
+                close()
+            return EXIT_CONFIG_ERROR
+        store = TaskStore(database)
+        dashboard = None
+        server = None
+        dashboard_thread = None
+        try:
+            dashboard = create_dashboard_server(store, port=args.dashboard_port)
+            server = create_api_server(orchestrator, port=args.api_port)
+            print(f"HARNESS_API_URL=http://127.0.0.1:{server.server_port}", flush=True)
+            print(
+                f"HARNESS_DASHBOARD_URL=http://127.0.0.1:{dashboard.server_port}",
+                flush=True,
+            )
+            dashboard_thread = threading.Thread(
+                target=dashboard.serve_forever,
+                name="harness-dashboard",
+                daemon=True,
+            )
+            dashboard_thread.start()
+            server.serve_forever()
+        except KeyboardInterrupt:
+            return EXIT_OK
+        finally:
+            if server is not None:
+                server.server_close()
+            if dashboard is not None:
+                dashboard.shutdown()
+                if dashboard_thread is not None:
+                    dashboard_thread.join()
+                dashboard.server_close()
+            store.close()
+            close = getattr(orchestrator, "close", None)
+            if callable(close):
+                close()
+        return EXIT_OK
 
     database = checkpoint_path()
     if not _confirm_state_directory(database, stdin=sys.stdin):
@@ -240,6 +302,154 @@ def run_once(orchestrator: Orchestrator, prompt: str) -> int:
 
     print(reply)
     return EXIT_OK
+
+
+def launch_tui() -> int:
+    """Run OpenTUI, requesting consent for every downloaded installer."""
+    project_root = Path(__file__).resolve().parents[2]
+    tui_dir = project_root / "tui"
+    bun = _find_bun()
+    if bun is None:
+        if not _bootstrap_bun(stdin=sys.stdin):
+            return EXIT_CONFIG_ERROR
+        bun = _find_bun()
+        if bun is None:
+            _fail("Bun installer completed but Bun was not found in ~/.bun/bin")
+            return EXIT_CONFIG_ERROR
+    if not (tui_dir / "node_modules" / "@opentui" / "core").exists():
+        if not _confirm_tui_install(tui_dir, stdin=sys.stdin):
+            _fail("TUI dependency installation declined or requires an interactive terminal")
+            return EXIT_CONFIG_ERROR
+        try:
+            result = subprocess.run(
+                [str(bun), "install", "--frozen-lockfile"],
+                cwd=tui_dir,
+                check=False,
+            )
+        except OSError as exc:
+            _fail(f"could not install TUI dependencies: {_describe(exc)}")
+            return EXIT_FAILURE
+        if result.returncode != 0:
+            _fail(f"TUI dependency installation failed with exit code {result.returncode}")
+            return result.returncode
+        if not (tui_dir / "node_modules" / "@opentui" / "core").exists():
+            _fail("TUI dependencies remain unavailable after installation")
+            return EXIT_CONFIG_ERROR
+
+    try:
+        # Invoke the resolved executable directly: Bun installed under
+        # ~/.bun/bin may not be on PATH, so `bun run` can fail when it tries
+        # to resolve the script's `bun` command by name.
+        process = subprocess.Popen([str(bun), "src/index.ts"], cwd=tui_dir)
+    except OSError as exc:
+        _fail(f"could not start TUI: {_describe(exc)}")
+        return EXIT_FAILURE
+    try:
+        return process.wait()
+    except KeyboardInterrupt:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return EXIT_INTERRUPTED
+
+
+def _confirm_tui_install(tui_dir: Path, *, stdin: TextIO) -> bool:
+    """Ask before Bun downloads project dependencies."""
+    if not bool(getattr(stdin, "isatty", lambda: False)()):
+        return False
+    try:
+        prompt = (
+            "TUI dependencies are missing. Run 'bun install --frozen-lockfile' "
+            f"in {tui_dir}? [y/N] "
+        )
+        answer = input(prompt)
+    except (EOFError, OSError):
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
+def _find_bun() -> str | None:
+    """Resolve executable Bun from PATH, then from the standard home install path."""
+    path_bun = shutil.which("bun")
+    if path_bun is not None:
+        return path_bun
+
+    home_bun = Path.home() / ".bun" / "bin" / "bun"
+    if home_bun.is_file() and os.access(home_bun, os.X_OK):
+        return str(home_bun)
+    return None
+
+
+def _bootstrap_bun(*, stdin: TextIO) -> bool:
+    """Download and explicitly approve Bun's official installer before execution."""
+    if sys.platform not in {"linux", "darwin"}:
+        _fail("Automatic Bun installation supports Linux and macOS only; install Bun manually.")
+        return False
+    if not bool(getattr(stdin, "isatty", lambda: False)()):
+        _fail("Bun is missing; automatic installation requires an interactive terminal.")
+        return False
+    url = "https://bun.sh/install"
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": f"harness/{__version__}"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            final_url = response.geturl()
+            if not final_url.startswith("https://bun.sh/"):
+                _fail("Bun installer download redirected outside bun.sh; refusing.")
+                return False
+            script = response.read(1_000_001)
+    except (OSError, urllib.error.URLError) as exc:
+        _fail(f"could not download Bun installer: {_describe(exc)}")
+        return False
+    if len(script) > 1_000_000:
+        _fail("Bun installer is unexpectedly large; refusing to execute it.")
+        return False
+    try:
+        text = script.decode("utf-8")
+    except UnicodeDecodeError:
+        _fail("Bun installer is not valid UTF-8; refusing to execute it.")
+        return False
+    digest = hashlib.sha256(script).hexdigest()
+    print(
+        f"Downloaded Bun's official installer from {url} ({len(script)} bytes, "
+        f"SHA-256 {digest}). It will run as the current user; no sudo is used.",
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        f"\n--- downloaded installer source ({url}) ---\n{text}\n--- end installer source ---",
+        file=sys.stderr,
+        flush=True,
+    )
+    if not _confirm_bun_install(stdin=stdin):
+        _fail("Bun installation declined.")
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".sh") as handle:
+            handle.write(text)
+            handle.flush()
+            result = subprocess.run(
+                ["bash", handle.name],
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+    except OSError as exc:
+        _fail(f"could not execute Bun installer: {_describe(exc)}")
+        return False
+    if result.returncode != 0:
+        _fail(f"Bun installer failed with exit code {result.returncode}.")
+        return False
+    return True
+
+
+def _confirm_bun_install(*, stdin: TextIO) -> bool:
+    try:
+        answer = input("Execute this downloaded installer as your user? [y/N] ")
+    except (EOFError, OSError):
+        return False
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def run_repl(
