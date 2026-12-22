@@ -507,7 +507,10 @@ def run_repl(
             continue
 
         try:
-            reply = orchestrator.send(text)
+            reply = orchestrator.send(
+                text,
+                clarify=lambda question: input(f"planner> {question}\nyou> "),
+            )
         except Exception as exc:
             logger.debug("turn failed", exc_info=True)
             stderr.write(f"error: {_describe(exc)}\n")

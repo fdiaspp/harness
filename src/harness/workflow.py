@@ -279,17 +279,19 @@ class Planner:
     def __init__(self, model: Any, store: TaskStore) -> None:
         self.model, self.store = model, store
 
-    def plan(self, request: str) -> str:
-        plan_id = self.store.begin_plan(request)
-        try:
+    def plan(self, request: str, clarify: Callable[[str], str] | None = None) -> str:
+        """Iterate clarification before any durable plan/task creation."""
+        prompt = (
+            'Ask yourself: "Does it need any further clarification for the plan to be clear?" '
+            "Return JSON {questions: [...], tasks: [...]} and only return tasks when questions is empty. "
+            'Task shape: {"id":"task-1","description":"...","dependencies":[]}.'
+        )
+        current_request = request
+        for _ in range(20):
             response = self.model.invoke(
                 [
                     HumanMessage(
-                        content=(
-                            "Decompose the user request into small executable tasks. Return only JSON "
-                            'array: [{"id":"task-1","description":"...","dependencies":[]}]. '
-                            "Dependencies refer to task ids. Request: " + request
-                        )
+                        content=(prompt + "\nRequest and clarifications:\n" + current_request)
                     )
                 ]
             )
@@ -299,31 +301,34 @@ class Planner:
                 if isinstance(content, str)
                 else json.dumps(content, ensure_ascii=False, default=str)
             )
-            self.store.save_raw_output(plan_id, raw)
             text = self._text_content(content)
             fenced = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.I | re.S)
-            if fenced:
-                text = fenced.group(1).strip()
-            else:
-                text = text.strip()
-                if text[:1] not in "[{":
-                    starts = [
-                        position for position in (text.find("["), text.find("{")) if position >= 0
-                    ]
-                    if starts:
-                        start = min(starts)
-                        end = max(text.rfind("]"), text.rfind("}"))
-                        if end > start:
-                            text = text[start : end + 1]
+            text = fenced.group(1).strip() if fenced else text.strip()
+            if text[:1] not in "[{":
+                starts = [p for p in (text.find("["), text.find("{")) if p >= 0]
+                if starts:
+                    start = min(starts)
+                    end = max(text.rfind("]"), text.rfind("}"))
+                    if end > start:
+                        text = text[start : end + 1]
             parsed = json.loads(text)
+            questions = parsed.get("questions", []) if isinstance(parsed, dict) else []
             tasks = parsed.get("tasks") if isinstance(parsed, dict) else parsed
+            if questions:
+                if clarify is None:
+                    return "Clarification needed: " + " ".join(str(q) for q in questions)
+                answers = [clarify(str(question)) for question in questions]
+                current_request += "\nClarifications:\n" + "\n".join(
+                    f"- {q}: {a}" for q, a in zip(questions, answers, strict=True)
+                )
+                continue
             if not isinstance(tasks, list) or len(tasks) > 50:
                 raise ValueError("Planner must return a task array of at most 50 items")
-            self.store.attach_tasks(plan_id, tasks)
+            TaskStore._validate_tasks(tasks)
+            plan_id = self.store.create_plan(current_request, tasks)
+            self.store.save_raw_output(plan_id, raw)
             return plan_id
-        except Exception as exc:
-            self.store.fail_plan(plan_id, f"{type(exc).__name__}: {exc}")
-            raise
+        raise ValueError("Planner exceeded the clarification limit")
 
     @staticmethod
     def _text_content(content: Any) -> str:

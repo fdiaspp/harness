@@ -137,7 +137,7 @@ class Orchestrator:
     def tools(self) -> tuple[BaseTool, ...]:
         return self._tools
 
-    def send(self, text: str) -> str:
+    def send(self, text: str, *, clarify=None) -> str:
         """Send one user turn and return the assistant reply as plain text."""
 
         from harness.workflow import Coordinator, Planner, TaskStore, is_task_request
@@ -145,7 +145,9 @@ class Orchestrator:
         if is_task_request(text):
             store = TaskStore(self._workflow_path)
             try:
-                plan_id = Planner(self._planner_model, store).plan(text)
+                plan_id = Planner(self._planner_model, store).plan(text, clarify=clarify)
+                if plan_id.startswith("Clarification needed: "):
+                    return plan_id
 
                 def execute(description: str, session_id: str) -> str:
                     executor = Orchestrator(

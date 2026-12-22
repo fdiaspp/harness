@@ -374,12 +374,18 @@ python -m harness
   `/reset` rotates the thread id without deleting old checkpoints. `close()`
   closes the checkpointer connection for embedding applications.
 - **Task workflows.** Multi-step implementation/build requests are sent to the
-  configured model for JSON task decomposition. The SQLite workflow registry
+  configured model for iterative clarification before JSON task decomposition.
+  The planner repeatedly checks whether the plan needs further clarification;
+  the interactive CLI asks each resulting question and sends the answer back to
+  the planner. The local API exposes `needs_input` on the existing turn and
+  accepts each answer as `{"turn_id":"...","answer":"..."}` until planning
+  finishes. No plan or task row is created until the planner returns an
+  unambiguous task list. The SQLite workflow registry
   validates dependency graphs, gives each task a stable executor session ID,
   runs dependency-ready tasks, and persists claims, status, results, and reply
   messages in the same database file as LangGraph checkpoints. The request and
-  raw planner output are stored before parsing; malformed plans and planner
-  errors remain visible in the task monitor for inspection. Executors are
+  raw planner output are stored with accepted plans. Malformed plans are
+  rejected before execution. Executors are
   currently scheduled sequentially, even when multiple branches are ready.
 - **Local inspection.** `create_dashboard_server(store)` serves a read-only
   task dependency graph, task details and executor messages. Run
@@ -398,9 +404,11 @@ python -m harness
   `HARNESS_API_URL` startup line, and terminates the API child on exit. Turns
   are serialized because the conversation thread is shared. `GET /api/state`
   exposes persisted messages and workflow plans;
-  `POST /api/turn` accepts `{ "prompt": "..." }`. Current progress is a
-  working indicator plus persisted plan/task state; token-level model/tool
-  events are not streamed yet.
+  `POST /api/turn` accepts `{ "prompt": "..." }`. The TUI shows an animated
+  working indicator while a turn or clarification answer is processing and
+  clears it on completion, failure, or when input is requested. No model
+  thoughts or unverified progress are shown; token-level model/tool events are
+  not streamed yet.
 - **Bounded prompts.** `build_prompt` applies `HARNESS_HISTORY_LIMIT` and
   advances the window to a human message so the model never receives a
   conversation truncated mid-exchange.

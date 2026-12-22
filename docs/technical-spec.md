@@ -351,8 +351,11 @@ checkpoints by `thread_id`; `/reset` rotates the active thread without deleting
 earlier sessions.
 
 **FR-38 — Task planning.** Requests recognized as multi-step work are decomposed
-into validated JSON microtasks with dependencies. Invalid, cyclic or oversized
-plans are rejected before execution.
+into validated JSON microtasks with dependencies. The planner may ask iterative
+clarifying questions; answers are incorporated before a final task list is
+accepted. No plan record is created until the planner returns a valid task list.
+Invalid, cyclic, malformed, or oversized plans are rejected before execution.
+The accepted raw planner output is persisted with the plan.
 
 **FR-39 — Task coordination.** Every task has a distinct executor session ID.
 The coordinator claims dependency-ready tasks, records status/results/messages,

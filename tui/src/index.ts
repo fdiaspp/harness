@@ -1,29 +1,10 @@
 import { createCliRenderer, TextRenderable, BoxRenderable } from "@opentui/core";
 import { spawn } from "node:child_process";
 
-type ApiState = { plans?: Array<{ request: string; raw_output?: string | null; planning_error?: string | null; tasks: Array<{label: string; description: string; status: string; claimed_by?: string | null; dependency_labels?: string[]; result?: string | null; messages?: Array<{role: string; content: string}> }> }>; turns?: Array<{id:string;status:string;reply?:string;error?:string}> };
+type ApiState = { plans?: Array<{ request: string; raw_output?: string | null; planning_error?: string | null; tasks: Array<{label: string; description: string; status: string; claimed_by?: string | null; dependency_labels?: string[]; result?: string | null; messages?: Array<{role: string; content: string}> }> }>; turns?: Array<{id:string;status:string;reply?:string;error?:string;question?:string}> };
 const backend = spawn("harness", ["--api", "--api-port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
-const backendLogLines: string[] = [];
-const MAX_BACKEND_LOG_LINES = 12;
-const MAX_BACKEND_LOG_LINE_LENGTH = 240;
-let backendLogPending = "";
-const cleanBackendLog = (value: string) => value
-  .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-  .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
-  .slice(0, MAX_BACKEND_LOG_LINE_LENGTH);
-backend.stderr.setEncoding("utf8");
-backend.stderr.on("data", (chunk: string) => {
-  backendLogPending += chunk;
-  const lines = backendLogPending.split(/\r?\n/);
-  backendLogPending = lines.pop() ?? "";
-  for (const line of lines) {
-    backendLogLines.push(cleanBackendLog(line));
-    if (backendLogLines.length > MAX_BACKEND_LOG_LINES) backendLogLines.shift();
-  }
-  if (backendLogPending.length > MAX_BACKEND_LOG_LINE_LENGTH) {
-    backendLogPending = backendLogPending.slice(-MAX_BACKEND_LOG_LINE_LENGTH);
-  }
-});
+// Consume backend stderr without exposing operational logs in the TUI.
+backend.stderr.resume();
 const startup = await new Promise<{ apiUrl: string; dashboardUrl: string }>((resolve, reject) => {
   const timeout = setTimeout(() => reject(new Error("API startup timed out")), 15_000);
   backend.stdout.setEncoding("utf8");
@@ -68,21 +49,47 @@ updatePaneLayout();
 let draft = "";
 let transcript = "Connected. Type a message and press Enter. /quit exits.\n";
 let busy = false;
+let spinnerFrame = 0;
+let pendingClarificationTurn: string | undefined;
+const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const render = (state?: ApiState) => {
-  const plans = (state?.plans ?? []).map(p => `▸ Plan request: ${p.request}${p.planning_error ? `\n  Planner error: ${p.planning_error}` : ""}${p.raw_output ? `\n  Planner output: ${p.raw_output}` : ""}\n${p.tasks.map(t => `  ${t.status === "completed" ? "✓" : t.status === "running" ? "◉" : t.status === "failed" ? "!" : "○"} ${t.label}: ${t.description}\n      Status: ${t.status} · Claimed by: ${t.claimed_by ?? "unclaimed"}\n      Dependencies: ${(t.dependency_labels ?? []).join(", ") || "none"}${t.result ? `\n      Result: ${t.result}` : ""}${(t.messages ?? []).map(m => `\n      ${m.role}: ${m.content}`).join("")}`).join("\n")}`).join("\n\n");
-  const turns = (state?.turns ?? []).slice(-3).map(t => `Turn ${t.status}${t.reply ? `: ${t.reply}` : ""}${t.error ? `: ${t.error}` : ""}`).join("\n");
-  chatDisplay.content = `${transcript}\n\n> ${draft}`;
-  const backendLogs = [...backendLogLines, ...(backendLogPending ? [cleanBackendLog(backendLogPending)] : [])].slice(-MAX_BACKEND_LOG_LINES);
-  planDisplay.content = `Current turn: ${busy ? "running" : "idle"}\nTask dashboard: ${dashboardUrl}\n\n${turns || "No turns yet."}\n\n${plans || "No plans yet."}\n\nBackend log (recent):\n${backendLogs.join("\n") || "No backend logs."}`;
+  const statusIcon: Record<string, string> = {
+    pending: "○",
+    running: "◉",
+    completed: "✓",
+    failed: "✗",
+  };
+  const plans = (state?.plans ?? []).map(p => [
+    `▸ ${p.request}`,
+    ...p.tasks.map(t => `${statusIcon[t.status] ?? "•"} ${t.label}. ${t.description}`),
+  ].join("\n"))
+    .filter(Boolean)
+    .join("\n\n");
+  const activity = busy ? `\n${spinnerFrames[spinnerFrame % spinnerFrames.length]} Agent call in progress…` : "";
+  chatDisplay.content = `${transcript}${activity}\n\n> ${draft}`;
+  planDisplay.content = `Task dashboard: ${dashboardUrl}\n\n${plans || "No plans yet."}`;
   renderer.requestRender();
 };
+const spinnerTimer = setInterval(() => {
+  if (busy) {
+    spinnerFrame++;
+    render();
+  }
+}, 100);
 async function poll(turnId: string) {
   while (busy) {
     try {
       const state = await (await fetch(`${url}/api/state`)).json() as ApiState;
       render(state);
       const turn = state.turns?.find(item => item.id === turnId);
+      if (turn?.status === "needs_input") {
+        pendingClarificationTurn = turnId;
+        transcript += `Planner: ${turn.question ?? "Please clarify the request."}\nYour answer: `;
+        render(state);
+        return;
+      }
       if (turn && turn.status !== "running") {
+        pendingClarificationTurn = undefined;
         transcript += turn.status === "completed"
           ? `Agent: ${turn.reply ?? "(empty reply)"}\n`
           : `Agent error: ${turn.error ?? "turn failed"}\n`;
@@ -99,14 +106,17 @@ renderer.addInputHandler(sequence => {
     const prompt = draft.trim(); draft = "";
     if (prompt === "/quit") { void shutdown(); return true; }
     if (!prompt || busy) { render(); return true; }
-    transcript += `\nYou: ${prompt}\n`;
+    const clarificationTurn = pendingClarificationTurn;
+    transcript += clarificationTurn ? `${prompt}\n` : `\nYou: ${prompt}\n`;
     busy = true; render();
     void (async () => {
       try {
         const response = await fetch(`${url}/api/turn`, {
           method: "POST",
           headers: {"content-type":"application/json"},
-          body: JSON.stringify({prompt}),
+          body: JSON.stringify(clarificationTurn
+            ? {turn_id: clarificationTurn, answer: prompt}
+            : {prompt}),
         });
         const data = await response.json() as {id?:string; error?:string};
         if (!response.ok || !data.id) {
@@ -130,6 +140,7 @@ renderer.addInputHandler(sequence => {
 });
 async function refresh() { try { render(await (await fetch(`${url}/api/state`)).json() as ApiState); } catch { render(); } }
 async function shutdown() {
+  clearInterval(spinnerTimer);
   process.stdout.off("resize", updatePaneLayout);
   backend.stderr.removeAllListeners("data");
   if (backend.exitCode === null && backend.signalCode === null) backend.kill("SIGTERM");

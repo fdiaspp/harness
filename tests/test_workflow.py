@@ -118,7 +118,7 @@ def test_planner_normalizes_fenced_and_structured_outputs_and_reopens(tmp_path, 
     reopened.close()
 
 
-def test_malformed_model_output_is_durably_visible(tmp_path) -> None:
+def test_malformed_model_output_does_not_create_plan(tmp_path) -> None:
     path = tmp_path / "planner.sqlite"
     store = TaskStore(path)
     output = "Here is a plan: {not-json}"
@@ -126,15 +126,11 @@ def test_malformed_model_output_is_durably_visible(tmp_path) -> None:
         Planner(FakeChatModel(responses=[output]), store).plan("Build it")
     store.close()
     reopened = TaskStore(path)
-    plan = reopened.plans()[0]
-    assert plan["request"] == "Build it"
-    assert plan["raw_output"] == output
-    assert plan["planning_error"]
-    assert plan["tasks"] == []
+    assert reopened.plans() == []
     reopened.close()
 
 
-def test_model_failure_still_leaves_a_durable_plan_record(tmp_path) -> None:
+def test_model_failure_does_not_create_plan(tmp_path) -> None:
     path = tmp_path / "planner.sqlite"
     store = TaskStore(path)
     with pytest.raises(RuntimeError, match="provider unavailable"):
@@ -142,11 +138,37 @@ def test_model_failure_still_leaves_a_durable_plan_record(tmp_path) -> None:
     store.close()
 
     reopened = TaskStore(path)
-    plan = reopened.plans()[0]
-    assert plan["request"] == "Build it"
-    assert plan["raw_output"] is None
-    assert "provider unavailable" in plan["planning_error"]
+    assert reopened.plans() == []
     reopened.close()
+
+
+def test_planner_clarifies_repeatedly_before_persisting_tasks(tmp_path) -> None:
+    store = TaskStore(tmp_path / "clarify.sqlite")
+    model = FakeChatModel(
+        responses=[
+            '{"questions":["Which platform?"],"tasks":[]}',
+            '{"questions":["Which database?"],"tasks":[]}',
+            '{"questions":[],"tasks":[{"id":"task-1","description":"Build web app",'
+            '"dependencies":[]}]}',
+        ]
+    )
+    questions = []
+
+    def answer(question: str) -> str:
+        questions.append(question)
+        assert store.plans() == []
+        return f"Answer for {question}"
+
+    plan_id = Planner(model, store).plan(
+        "Build an app",
+        clarify=answer,
+    )
+    assert len(questions) == 2
+    plan = store.get_plan(plan_id)
+    assert len(plan["tasks"]) == 1
+    assert all(f"Answer for {question}" in plan["request"] for question in questions)
+    assert plan["raw_output"] == model.responses[-1]
+    store.close()
 
 
 def test_planner_extracts_json_after_explanatory_text(tmp_path) -> None:

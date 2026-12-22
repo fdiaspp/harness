@@ -20,7 +20,9 @@ def create_api_server(orchestrator: Orchestrator, *, port: int = 0) -> Threading
     """Create an ephemeral-port-capable API; turns are serialized around the graph."""
     turn_lock = threading.Lock()
     state_lock = threading.Lock()
+    answer_condition = threading.Condition(state_lock)
     turns: dict[str, dict[str, object]] = {}
+    answers: dict[str, str] = {}
     store = TaskStore(orchestrator._workflow_path)
 
     class Handler(BaseHTTPRequestHandler):
@@ -35,13 +37,15 @@ def create_api_server(orchestrator: Orchestrator, *, port: int = 0) -> Threading
 
         def do_GET(self) -> None:
             if urlparse(self.path).path == "/api/state":
+                with state_lock:
+                    turn_snapshot = [dict(turn) for turn in turns.values()]
                 self._json(
                     200,
                     {
                         "thread_id": orchestrator.thread_id,
                         "messages": orchestrator.get_messages(),
                         "plans": store.plans(),
-                        "turns": list(turns.values()),
+                        "turns": turn_snapshot,
                     },
                 )
             else:
@@ -56,6 +60,24 @@ def create_api_server(orchestrator: Orchestrator, *, port: int = 0) -> Threading
                 if length < 1 or length > MAX_BODY:
                     raise ValueError("request body size is invalid")
                 payload = json.loads(self.rfile.read(length))
+                if isinstance(payload, dict) and "turn_id" in payload:
+                    turn_id = payload.get("turn_id")
+                    answer = payload.get("answer")
+                    if not isinstance(turn_id, str) or not isinstance(answer, str):
+                        raise ValueError("turn_id and answer must be strings")
+                    if not answer.strip() or len(answer) > 20_000:
+                        raise ValueError("answer must be non-empty and at most 20000 characters")
+                    with answer_condition:
+                        turn = turns.get(turn_id)
+                        if turn is None or turn.get("status") != "needs_input":
+                            self._json(409, {"error": "turn is not waiting for clarification"})
+                            return
+                        answers[turn_id] = answer.strip()
+                        turn["status"] = "running"
+                        turn.pop("question", None)
+                        answer_condition.notify_all()
+                    self._json(202, {"id": turn_id, "status": "running"})
+                    return
                 prompt = payload.get("prompt") if isinstance(payload, dict) else None
                 if not isinstance(prompt, str) or not prompt.strip():
                     raise ValueError("prompt must be a non-empty string")
@@ -70,18 +92,29 @@ def create_api_server(orchestrator: Orchestrator, *, port: int = 0) -> Threading
                 turn = {"id": turn_id, "status": "running", "prompt": prompt.strip()}
                 with state_lock:
                     turns[turn_id] = turn
+
                 def run_turn() -> None:
+                    def clarify(question: str) -> str:
+                        with answer_condition:
+                            turn.update(status="needs_input", question=question)
+                            answer_condition.notify_all()
+                            answer_condition.wait_for(lambda: turn_id in answers)
+                            return answers.pop(turn_id)
+
                     try:
-                        reply = orchestrator.send(prompt.strip())
-                        turn.update(status="completed", reply=reply)
+                        reply = orchestrator.send(prompt.strip(), clarify=clarify)
+                        with state_lock:
+                            turn.update(status="completed", reply=reply)
                     except Exception as exc:
                         logger.exception("local API turn failed")
-                        turn.update(
-                            status="failed",
-                            error=redact(str(exc))[:300] or type(exc).__name__,
-                        )
+                        with state_lock:
+                            turn.update(
+                                status="failed",
+                                error=redact(str(exc))[:300] or type(exc).__name__,
+                            )
                     finally:
                         turn_lock.release()
+
                 threading.Thread(target=run_turn, daemon=True).start()
                 self._json(202, {"id": turn_id, "status": "running"})
             except (ValueError, json.JSONDecodeError) as exc:
