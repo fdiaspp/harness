@@ -1,8 +1,0 @@
-{
-  "name": "harness-tui",
-  "private": true,
-  "type": "module",
-  "scripts": { "start": "bun src/index.ts" },
-  "dependencies": { "@opentui/core": "^0.1.70" },
-  "devDependencies": { "typescript": "^5.7.0" }
-}
